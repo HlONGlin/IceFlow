@@ -70,11 +70,12 @@ class RuntimePanelTest {
 
     @Test fun connectionPanelTestsOnTapAndShowsResultWithoutNodeName() {
         val test = mutableStateOf(ConnectionTestState())
+        val trafficState = mutableStateOf(TrafficSnapshot(upSpeed = 2048, downSpeed = 4096))
         var clicks = 0
         rule.setContent {
             IceFlowTheme {
-                ConnectionPanel(VpnState.Connected("Hidden node name", 1000), TrafficSnapshot(upSpeed = 2048, downSpeed = 4096),
-                    6000, test.value, { clicks++; test.value = ConnectionTestState(testing = true) })
+                ConnectionPanel(VpnState.Connected("Hidden node name", 1000), trafficState,
+                    test.value, { clicks++; test.value = ConnectionTestState(testing = true) })
             }
         }
         rule.onNodeWithText("Hidden node name", substring = true).assertDoesNotExist()
@@ -92,13 +93,13 @@ class RuntimePanelTest {
     }
 
     @Test fun waitingNetworkShowsRecoveryStatusAndStopActionInsteadOfTrafficStats() {
+        val trafficState = mutableStateOf(TrafficSnapshot(upSpeed = 2048, downSpeed = 4096))
         var stopClicks = 0
         rule.setContent {
             IceFlowTheme {
                 ConnectionPanel(
                     VpnState.WaitingNetwork,
-                    TrafficSnapshot(upSpeed = 2048, downSpeed = 4096),
-                    6000,
+                    trafficState,
                     ConnectionTestState(),
                     {},
                     onStopWaiting = { stopClicks++ },

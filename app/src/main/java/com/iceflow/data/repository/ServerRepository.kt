@@ -15,12 +15,20 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.AtomicMoveNotSupportedException
+import java.util.concurrent.Executors
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /** 节点与订阅的持久化（JSON 文件，原子写入）。 */
 class ServerRepository(private val file: File) {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
+    private val persistenceLock = Any()
+    private var stateVersion = 0L
+    private var persistedVersion = 0L
+    private var persistenceScheduled = false
+    private val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "ServerRepo-IO").also { it.isDaemon = true } }
     private val backup = File(file.path + ".bak")
     var recoveryMessage: String? = null
         private set
@@ -54,11 +62,11 @@ class ServerRepository(private val file: File) {
 
     fun updateServer(server: ServerProfile) = mutate { s -> s.copy(servers = s.servers.map { if (it.id == server.id) server.copy(manuallyAdded = it.manuallyAdded) else it }) }
 
-    fun addTraffic(id: String, upload: Long, download: Long) = mutate { s ->
+    fun addTraffic(id: String, upload: Long, download: Long) = mutateAndPersist { s ->
         s.copy(servers = s.servers.map { if (it.id == id) it.copy(uploadBytes = it.uploadBytes + upload, downloadBytes = it.downloadBytes + download) else it })
     }
 
-    fun select(id: String) = mutate { it.copy(selectedId = id) }
+    fun select(id: String) = mutateAsync { it.copy(selectedId = id) }
 
     fun delete(id: String) = mutate { s ->
         val remaining = s.servers.filterNot { it.id == id }
@@ -68,7 +76,7 @@ class ServerRepository(private val file: File) {
         )
     }
 
-    fun updateLatency(id: String, latencyMs: Int) = mutate { s ->
+    fun updateLatency(id: String, latencyMs: Int) = mutateAsync { s ->
         s.copy(servers = s.servers.map { if (it.id == id) it.copy(latencyMs = latencyMs) else it })
     }
 
@@ -197,7 +205,7 @@ class ServerRepository(private val file: File) {
     fun moveServerToLocalGroup(serverId: String, groupId: String?) = mutate { s -> s.copy(servers = s.servers.map { if (it.id == serverId) it.copy(groupId = groupId) else it }) }
 
     /** 设置指定分组（本地分组或订阅）的排序方式；groupId 为 null 时表示未分组节点。 */
-    fun setGroupSort(groupId: String?, sort: GroupSort) = mutate { s ->
+    fun setGroupSort(groupId: String?, sort: GroupSort) = mutateAsync { s ->
         if (groupId == null) s.copy(localSort = sort)
         else s.copy(
             localGroups = s.localGroups.map { if (it.id == groupId) it.copy(sort = sort) else it },
@@ -205,7 +213,7 @@ class ServerRepository(private val file: File) {
         )
     }
 
-    fun selectGroup(groupId: String?) = mutate { it.copy(selectedGroupId = groupId) }
+    fun selectGroup(groupId: String?) = mutateAsync { it.copy(selectedGroupId = groupId) }
 
     /** 按 [ids] 的顺序重排分组内节点，并把分组排序切回“原始”，使手动顺序生效。 */
     fun reorderServers(groupId: String?, ids: List<String>) = mutate { s ->
@@ -306,21 +314,23 @@ class ServerRepository(private val file: File) {
     }
 
     fun replace(store: ServerStore) {
-        synchronized(lock) {
-            val wasUnreadable = unreadable
-            if (wasUnreadable) {
-                val suffix = ".corrupt-${System.currentTimeMillis()}"
-                listOf(file, backup).filter { it.exists() }.forEach {
-                    Files.copy(it.toPath(), File(it.path + suffix).toPath())
+        synchronized(persistenceLock) {
+            synchronized(lock) {
+                val wasUnreadable = unreadable
+                if (wasUnreadable) {
+                    val suffix = ".corrupt-${System.currentTimeMillis()}"
+                    listOf(file, backup).filter { it.exists() }.forEach {
+                        Files.copy(it.toPath(), File(it.path + suffix).toPath())
+                    }
                 }
-            }
-            unreadable = false
-            try {
-                mutate(force = true) { store }
-                recoveryMessage = null
-            } catch (error: Exception) {
-                unreadable = wasUnreadable
-                throw error
+                unreadable = false
+                try {
+                    mutate(force = true) { store }
+                    recoveryMessage = null
+                } catch (error: Exception) {
+                    unreadable = wasUnreadable
+                    throw error
+                }
             }
         }
     }
@@ -339,16 +349,133 @@ class ServerRepository(private val file: File) {
     }
 
     private fun mutate(force: Boolean = false, block: (ServerStore) -> ServerStore) {
+        synchronized(persistenceLock) {
+            synchronized(lock) {
+                check(!unreadable) { recoveryMessage.orEmpty() }
+                val current = _store.value
+                val changed = block(current)
+                val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key })
+                if (!force && next == current && file.exists()) return
+                file.parentFile?.mkdirs()
+                // Back up the decoded state, never a damaged primary file.
+                writeAtomic(backup, json.encodeToString(ServerStore.serializer(), current))
+                writeAtomic(file, json.encodeToString(ServerStore.serializer(), next))
+                _store.value = next
+                stateVersion++
+                persistedVersion = stateVersion
+            }
+        }
+    }
+
+    private fun mutateAndPersist(block: (ServerStore) -> ServerStore) {
+        val previous: ServerStore
+        val requiredVersion: Long
         synchronized(lock) {
             check(!unreadable) { recoveryMessage.orEmpty() }
-            val changed = block(_store.value)
+            previous = _store.value
+            val changed = block(previous)
             val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key })
-            if (!force && next == _store.value && file.exists()) return
-            file.parentFile?.mkdirs()
-            // Back up the decoded state, never a damaged primary file.
-            writeAtomic(backup, json.encodeToString(ServerStore.serializer(), _store.value))
-            writeAtomic(file, json.encodeToString(ServerStore.serializer(), next))
+            if (next == previous && file.exists()) return
             _store.value = next
+            stateVersion++
+            requiredVersion = stateVersion
+        }
+        persistThrough(requiredVersion, previous)
+    }
+
+    /**
+     * Publish the new state immediately (so the UI responds on this call), then
+     * persist asynchronously on the dedicated IO thread.  Use only for
+     * high-frequency mutations where the UI should publish before the disk write,
+     * including selection, latency results, sort preferences and traffic totals.
+     */
+    private fun mutateAsync(block: (ServerStore) -> ServerStore) {
+        var schedulePersistence = false
+        synchronized(lock) {
+            check(!unreadable) { recoveryMessage.orEmpty() }
+            val current = _store.value
+            val changed = block(current)
+            val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key })
+            if (next != current || !file.exists()) {
+                _store.value = next
+                stateVersion++
+            }
+            if (persistedVersion >= stateVersion) return
+            if (!persistenceScheduled) {
+                persistenceScheduled = true
+                schedulePersistence = true
+            }
+        }
+        if (schedulePersistence) ioExecutor.execute(::persistPendingChanges)
+    }
+
+    private fun persistThrough(requiredVersion: Long, previous: ServerStore) {
+        synchronized(persistenceLock) {
+            while (true) {
+                val snapshot: ServerStore
+                val snapshotVersion: Long
+                synchronized(lock) {
+                    if (persistedVersion >= requiredVersion) return
+                    snapshot = _store.value
+                    snapshotVersion = stateVersion
+                }
+                file.parentFile?.mkdirs()
+                val content = json.encodeToString(ServerStore.serializer(), snapshot)
+                val backupContent = if (snapshotVersion == requiredVersion) {
+                    json.encodeToString(ServerStore.serializer(), previous)
+                } else {
+                    content
+                }
+                writeAtomic(backup, backupContent)
+                writeAtomic(file, content)
+                synchronized(lock) {
+                    persistedVersion = maxOf(persistedVersion, snapshotVersion)
+                }
+            }
+        }
+    }
+
+    private fun persistPendingChanges() {
+        var attemptedVersion = Long.MIN_VALUE
+        try {
+            while (true) {
+                synchronized(persistenceLock) {
+                    val snapshot: ServerStore?
+                    val snapshotVersion: Long
+                    synchronized(lock) {
+                        snapshotVersion = stateVersion
+                        snapshot = if (persistedVersion < stateVersion) _store.value else null
+                    }
+                    if (snapshot != null) {
+                        attemptedVersion = snapshotVersion
+                        file.parentFile?.mkdirs()
+                        val content = json.encodeToString(ServerStore.serializer(), snapshot)
+                        writeAtomic(backup, content)
+                        writeAtomic(file, content)
+                        synchronized(lock) {
+                            persistedVersion = maxOf(persistedVersion, snapshotVersion)
+                        }
+                    }
+                }
+                synchronized(lock) {
+                    if (persistedVersion >= stateVersion) {
+                        persistenceScheduled = false
+                        return
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            val retryForNewerState = synchronized(lock) {
+                persistenceScheduled = false
+                if (stateVersion > attemptedVersion) {
+                    persistenceScheduled = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (retryForNewerState) ioExecutor.execute(::persistPendingChanges)
+            Logger.getLogger(ServerRepository::class.java.name).log(Level.WARNING, "Could not save server changes", error)
         }
     }
 }

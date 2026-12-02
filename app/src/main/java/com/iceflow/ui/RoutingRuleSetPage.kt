@@ -52,7 +52,7 @@ import kotlinx.coroutines.withContext
         Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { if (busy == null) back() }) { Icon(Icons.Default.Close, T("common.close")) }
             Text(T("route.ruleSetsTitle"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            IconButton(onClick = { add = true }) { Icon(Icons.Default.Add, T("route.ruleSetAdd"), tint = MaterialTheme.colorScheme.primary) }
+            IconButton(onClick = { add = true }, enabled = busy == null) { Icon(Icons.Default.Add, T("route.ruleSetAdd"), tint = MaterialTheme.colorScheme.primary) }
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp)) }
         if (settings.remoteRuleSets.isEmpty()) {
@@ -129,11 +129,28 @@ import kotlinx.coroutines.withContext
     deleting?.let { set -> AlertDialog(
         onDismissRequest = { deleting = null }, title = { Text(T("route.ruleSetDeleteTitle")) }, text = { Text(T("route.ruleSetDeleteBody")) },
         confirmButton = { TextButton({
-            update { current ->
-                val remaining = current.remoteRuleSets.filterNot { item -> item.id == set.id }
-                current.copy(remoteRuleSets = remaining, expandedRemoteRules = repository.loadEnabled(remaining))
+            val remaining = settings.remoteRuleSets.filterNot { item -> item.id == set.id }
+            busy = set.id
+            scope.launch {
+                try {
+                    val expanded = withContext(Dispatchers.IO) { repository.loadEnabled(remaining) }
+                    update { current ->
+                        current.copy(
+                            remoteRuleSets = current.remoteRuleSets.filterNot { it.id == set.id },
+                            expandedRemoteRules = expanded,
+                        )
+                    }
+                    RemoteRuleSetScheduler.cancel(context, set.id)
+                    withContext(Dispatchers.IO) { repository.delete(set.id) }
+                    message = null
+                } catch (error: Exception) {
+                    message = error.message ?: updateFailedText
+                } finally {
+                    refresh++
+                    busy = null
+                }
             }
-            RemoteRuleSetScheduler.cancel(context, set.id); repository.delete(set.id); deleting = null; refresh++
+            deleting = null
         }) { Text(T("common.delete")) } },
         dismissButton = { TextButton({ deleting = null }) { Text(T("common.cancel")) } },
     ) }

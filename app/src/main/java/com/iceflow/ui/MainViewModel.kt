@@ -6,6 +6,7 @@ import com.iceflow.IceFlowApp
 import com.iceflow.core.RustBridge
 import com.iceflow.core.ConnectionProbe
 import com.iceflow.core.CoreVariantBridge
+import com.iceflow.core.XrayBridge
 import com.iceflow.data.BackupCodec
 import com.iceflow.data.BoundedTextReader
 import com.iceflow.data.DeepLinkError
@@ -150,7 +151,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     val appVersion: String = BuildConfig.VERSION_NAME
-    val xrayVersion: String? by lazy { CoreVariantBridge.coreVersionLabel }
+    val xrayVersion: String? by lazy { XrayBridge.version() }
     val coreVersion: String? by lazy { RustBridge.version() }
     private val _connectionTest = MutableStateFlow(ConnectionTestState())
     val connectionTest = _connectionTest.asStateFlow()
@@ -310,7 +311,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _subscriptionLoad.value = SubscriptionLoadState.Loading
         runCatching {
             val download = SubscriptionFetcher.fetch(url)
-            val servers = ShareLinkParser.parseMany(download.body)
+            val servers = withContext(Dispatchers.Default) {
+                ShareLinkParser.parseMany(download.body)
+            }
             check(servers.isNotEmpty()) { "订阅中没有可识别的节点" }
             SubscriptionPreview(name, url, servers, download.userInfo, download.downloadedBytes)
         }.onSuccess { preview ->
@@ -326,15 +329,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val state = _subscriptionLoad.value
         if (state !is SubscriptionLoadState.Preview) return
         val preview = pendingPreview ?: return
-        runCatching {
-            container.servers.upsertSubscription(preview.url, preview.name, preview.servers, groupId, preview.userInfo, preview.downloadedBytes)
-            container.servers.store.value.subscriptions.firstOrNull { it.id == groupId }?.let { SubscriptionScheduler.schedule(getApplication(), it) }
-        }.onSuccess {
-            _subscriptionLoad.value = SubscriptionLoadState.Idle
-            pendingPreview = null
-            _messages.tryEmit(s("sub.previewCount", preview.name, preview.servers.size))
-        }.onFailure { error ->
-            _subscriptionLoad.value = SubscriptionLoadState.Failure(error.message ?: "保存订阅失败")
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    container.servers.upsertSubscription(preview.url, preview.name, preview.servers, groupId, preview.userInfo, preview.downloadedBytes)
+                    container.servers.store.value.subscriptions.firstOrNull { it.id == groupId }?.let { SubscriptionScheduler.schedule(getApplication(), it) }
+                }
+            }.onSuccess {
+                _subscriptionLoad.value = SubscriptionLoadState.Idle
+                pendingPreview = null
+                _messages.tryEmit(s("sub.previewCount", preview.name, preview.servers.size))
+            }.onFailure { error ->
+                _subscriptionLoad.value = SubscriptionLoadState.Failure(error.message ?: "保存订阅失败")
+            }
         }
     }
 
@@ -394,18 +401,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun importText(text: String?, groupId: String? = null) {
-        val servers = runCatching { ShareLinkParser.parseMany(text.orEmpty()) }.getOrElse {
-            _messages.tryEmit(s("home.import.failed", it.message ?: ""))
-            return
-        }
-        if (servers.isEmpty()) {
-            _messages.tryEmit(s("home.import.empty"))
-        } else {
-            // 优先使用调用方传入的当前分组；没有传入时回退到仓库记住的当前分组。
-            // 没有可用本地分组时自动新建一个并切换过去。
-            val targetGroupId = groupId ?: store.value.selectedGroupId
-            val group = container.servers.importServers(servers, targetGroupId)
-            _messages.tryEmit(s("home.import.done", servers.size, group.name))
+        viewModelScope.launch {
+            val parsed = withContext(Dispatchers.Default) {
+                runCatching { ShareLinkParser.parseMany(text.orEmpty()) }
+            }
+            val servers = parsed.getOrElse {
+                _messages.tryEmit(s("home.import.failed", it.message ?: ""))
+                return@launch
+            }
+            if (servers.isEmpty()) {
+                _messages.tryEmit(s("home.import.empty"))
+            } else {
+                val targetGroupId = groupId ?: store.value.selectedGroupId
+                val group = withContext(Dispatchers.IO) {
+                    container.servers.importServers(servers, targetGroupId)
+                }
+                _messages.tryEmit(s("home.import.done", servers.size, group.name))
+            }
         }
     }
 
@@ -490,9 +502,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshOne(url: String, name: String, expectedId: String? = null) {
         runCatching {
             val download = SubscriptionFetcher.fetch(url)
-            val servers = ShareLinkParser.parseMany(download.body)
+            val servers = withContext(Dispatchers.Default) {
+                ShareLinkParser.parseMany(download.body)
+            }
             check(servers.isNotEmpty()) { "订阅中没有可识别的节点" }
-            container.servers.upsertSubscription(url, name, servers, expectedId, download.userInfo, download.downloadedBytes)
+            withContext(Dispatchers.IO) {
+                container.servers.upsertSubscription(url, name, servers, expectedId, download.userInfo, download.downloadedBytes)
+            }
             container.servers.store.value.subscriptions.firstOrNull { it.url == url }?.let { SubscriptionScheduler.schedule(getApplication(), it) }
             servers.size
         }.onSuccess { _messages.emit(s("sub.refreshDone", name, it)) }

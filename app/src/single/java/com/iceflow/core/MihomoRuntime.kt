@@ -13,6 +13,7 @@ internal interface MihomoNative {
     fun attach(fd: Int, mtu: Int)
     fun stopTun()
     fun stop()
+    fun stopForReconnect()
     fun coreRunning(): Boolean
     fun healthy(): Boolean
     fun stats(): String
@@ -29,6 +30,7 @@ internal object GomobileMihomo : MihomoNative {
     override fun attach(fd: Int, mtu: Int) = Libmihomo.attachTun(fd.toLong(), mtu.toLong())
     override fun stopTun() = Libmihomo.stopTun()
     override fun stop() = Libmihomo.stop()
+    override fun stopForReconnect() = Libmihomo.stopForReconnect()
     override fun coreRunning() = Libmihomo.coreRunning()
     override fun healthy() = Libmihomo.isRunning()
     override fun stats() = Libmihomo.statsJSON()
@@ -44,6 +46,7 @@ internal class MihomoRuntime(private val native: MihomoNative = GomobileMihomo) 
     fun attachTun(fd: Int, mtu: Int) = native.attach(fd, mtu)
     fun stopTun() { if (isReady) native.stopTun() }
     fun stop() { if (isReady) native.stop() }
+    fun stopForReconnect() { if (isReady) native.stopForReconnect() }
     fun isCoreRunning() = isReady && native.coreRunning()
     fun isHealthy() = isReady && native.healthy()
     fun stats(): LongArray {

@@ -20,6 +20,8 @@ import com.iceflow.IceFlowApp
 import com.iceflow.MainActivity
 import com.iceflow.R
 import com.iceflow.core.CoreVariantBridge
+import com.iceflow.data.model.AppSettings
+import com.iceflow.data.model.ServerStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -33,7 +35,6 @@ import kotlin.math.min
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.combine
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -62,13 +63,18 @@ class IceFlowVpnService : VpnService() {
     private sealed interface Command {
         data object Start : Command
         data class Stop(val startId: Int? = null) : Command
-        data object Switch : Command
+        data class Switch(val force: Boolean = false) : Command
         data object CoreFailed : Command
         /** 用户在"等待网络恢复"时手动点击重试 */
         data object RetryNow : Command
         data class Retry(val generation: Long) : Command
         data class Available(val network: Network) : Command
         data class Lost(val network: Network) : Command
+    }
+
+    private data class ConnectionConfiguration(val serverId: String?, val settings: AppSettings, val config: String?) {
+        fun matches(other: ConnectionConfiguration): Boolean =
+            serverId == other.serverId && settings.hasSameConnection(other.settings) && config == other.config
     }
 
     // A single consumer also serializes commands across retry delays.
@@ -88,6 +94,7 @@ class IceFlowVpnService : VpnService() {
     private var activeTunnelPass: String = ""
     // 当前运行中核心实际应用的配置；仅在配置一致时才允许复用，防止沿用旧配置
     @Volatile private var activeCoreConfig: String? = null
+    private var activeConfiguration: ConnectionConfiguration? = null
     private var persistedUp = 0L
     private var persistedDown = 0L
     private var persistedAt = 0L
@@ -121,16 +128,12 @@ class IceFlowVpnService : VpnService() {
         scope.launch {
             val container = (application as IceFlowApp).container
             combine(container.settings.settings, container.servers.store) { settings, store ->
-                val runtimeSettings = settings.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(settings.remoteRuleSets))
-                runtimeSettings to runCatching {
-                    store.selected?.let { CoreVariantBridge.buildConfig(it, runtimeSettings, includeInbound = false, store = store) }
-                }.fold({ it }, { "invalid:${it.message}" })
+                connectionConfiguration(settings, store)
             }
-                .distinctUntilChanged { old, new -> old.first.hasSameConnection(new.first) && old.second == new.second }
-                .drop(1)
+                .distinctUntilChanged(ConnectionConfiguration::matches)
                 // 配置变更时快速重连：debounce 从 400ms 降至 150ms，减少等待时间
                 .debounce(150)
-                .collect { commands.send(Command.Switch) }
+                .collect { commands.send(Command.Switch()) }
         }
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -147,7 +150,6 @@ class IceFlowVpnService : VpnService() {
         val currentState = VpnController.state.value
         val requestedAction = intent?.action
         val command = when {
-            requestedAction == ACTION_STOP && currentState == VpnState.Stopping -> return START_NOT_STICKY
             requestedAction == ACTION_STOP -> Command.Stop(startId)
             requestedAction == ACTION_START -> when (VpnEntryPolicy.primary(currentState, VpnEntryPoint.NOTIFICATION)) {
                 VpnUserOperation.CONNECT -> Command.Start
@@ -155,7 +157,7 @@ class IceFlowVpnService : VpnService() {
                 VpnUserOperation.RETRY -> Command.RetryNow
                 VpnUserOperation.IGNORE -> return START_NOT_STICKY
             }
-            requestedAction == ACTION_SWITCH -> Command.Switch
+            requestedAction == ACTION_SWITCH -> Command.Switch(force = true)
             requestedAction == ACTION_RETRY -> Command.RetryNow
             else -> Command.Start
         }
@@ -209,11 +211,14 @@ class IceFlowVpnService : VpnService() {
                 retryJob = null
                 startVpn()
             }
-            Command.Switch -> if (desiredController.shouldReconnectForConfigurationChange(VpnController.state.value)) {
-                resetRetry()
+            is Command.Switch -> if (desiredController.shouldReconnectForConfigurationChange(VpnController.state.value)) {
                 val container = (application as IceFlowApp).container
-                val newProfile = container.servers.selected
-                val sameNode = newProfile?.id == activeServerId
+                val store = container.servers.store.value
+                if (!command.force &&
+                    activeConfiguration?.matches(connectionConfiguration(container.settings.settings.value, store)) == true
+                ) return
+                resetRetry()
+                val sameNode = store.selected?.id == activeServerId
                 // 同节点快速重连：保留核心进程，只重启 TUN 转发
                 releaseResources(closeTun = false, stopXray = !sameNode)
                 startVpn()
@@ -269,6 +274,16 @@ class IceFlowVpnService : VpnService() {
         desiredController.invalidateRetries()
         retryJob?.cancel()
         retryJob = null
+    }
+
+    private fun connectionConfiguration(settings: AppSettings, store: ServerStore): ConnectionConfiguration {
+        val container = (application as IceFlowApp).container
+        val runtimeSettings = settings.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(settings.remoteRuleSets))
+        val profile = store.selected
+        val config = runCatching {
+            profile?.let { CoreVariantBridge.buildConfig(it, runtimeSettings, includeInbound = false, store = store) }
+        }.getOrElse { "invalid:${it.message}" }
+        return ConnectionConfiguration(profile?.id, runtimeSettings, config)
     }
 
     private fun scheduleRetry(delayMs: Long? = null) {
@@ -330,7 +345,8 @@ class IceFlowVpnService : VpnService() {
         mark("foreground")
 
         val container = (application as IceFlowApp).container
-        val profile = container.servers.selected ?: return fail(VpnErrorType.CONFIGURATION_OR_SUBSCRIPTION)
+        val store = container.servers.store.value
+        val profile = store.selected ?: return fail(VpnErrorType.CONFIGURATION_OR_SUBSCRIPTION)
         val settings = container.settings.settings.value
         if (!CoreVariantBridge.isReady) return fail(VpnErrorType.CORE_START_FAILED)
 
@@ -371,9 +387,10 @@ class IceFlowVpnService : VpnService() {
             val tunnelAuth = tunnelUser to tunnelPass
 
             failureType = VpnErrorType.CONFIGURATION_OR_SUBSCRIPTION
+            val configuration = connectionConfiguration(settings, store)
             val cfg = CoreVariantBridge.buildConfig(
-                profile, settings.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(settings.remoteRuleSets)),
-                store = container.servers.store.value,
+                profile, configuration.settings,
+                store = store,
                 tunnelPort = tunnelPort,
                 tunnelAuth = tunnelAuth
             )
@@ -383,7 +400,7 @@ class IceFlowVpnService : VpnService() {
                 if (coreAlreadyRunning) {
                     // 配置已变化（如公共 SOCKS 端口/认证），必须停止并按新配置重启核心
                     AppLog.write(this, "INFO", "连接配置已变化，重启 ${CoreVariantBridge.coreDisplayName} 核心以应用新配置")
-                    runCatching { CoreVariantBridge.stop() }
+                    runCatching { CoreVariantBridge.stopForReconnect() }
                         .onFailure { Log.w(TAG, "core stop on config change: $it") }
                     CoreVariantBridge.stopTun()
                 }
@@ -443,6 +460,7 @@ class IceFlowVpnService : VpnService() {
 
             if (destroyed) { releaseResources(closeTun = true, stopXray = true); return }
             activeServerId = profile.id
+            activeConfiguration = configuration
             persistedUp = 0
             persistedDown = 0
             persistedAt = SystemClock.elapsedRealtime()
@@ -525,6 +543,7 @@ class IceFlowVpnService : VpnService() {
      *  @param stopXray 是否停止 xray-core，重连时如果节点未变可以复用
      */
     private fun releaseResources(closeTun: Boolean = true, stopXray: Boolean = true): ResourceReleaseResult {
+        val startedAt = SystemClock.elapsedRealtime()
         VpnController.setState(VpnState.Stopping)
         val requestId = VpnController.beginResourceRelease()
         val failures = mutableListOf<String>()
@@ -532,17 +551,23 @@ class IceFlowVpnService : VpnService() {
         statsJob = null
         runCatching { persistTraffic(force = true) }
             .onFailure { failures += "Persist traffic: ${it.message}"; Log.w(TAG, "persist traffic: $it") }
-        if (!stopXray) {
-            runCatching { CoreVariantBridge.stopTun() }.onFailure { failures += "${CoreVariantBridge.tunLabel} stopTun: ${it.message}"; Log.w(TAG, "stopTun: $it") }
-        } else {
+        val trafficSavedAt = SystemClock.elapsedRealtime()
+        runCatching { CoreVariantBridge.stopTun() }.onFailure {
+            failures += "${CoreVariantBridge.tunLabel} stopTun: ${it.message}"
+            Log.w(TAG, "stopTun: $it")
+        }
+        val forwardingStoppedAt = SystemClock.elapsedRealtime()
+        if (stopXray) {
             activeServerId = null
+            activeConfiguration = null
             activeTunnelPort = 0
             activeTunnelUser = ""
             activeTunnelPass = ""
             activeCoreConfig = null
-            runCatching { CoreVariantBridge.stopTun() }.onFailure { failures += "${CoreVariantBridge.tunLabel} stopTun: ${it.message}"; Log.w(TAG, "stopTun: $it") }
             val stopFailureName = CoreVariantBridge.stopFailureName
-            runCatching { CoreVariantBridge.stop() }.onFailure {
+            runCatching {
+                if (closeTun) CoreVariantBridge.stop() else CoreVariantBridge.stopForReconnect()
+            }.onFailure {
                 failures += "$stopFailureName stop: ${it.message}"
                 Log.w(TAG, "${stopFailureName.lowercase()} stop: $it")
             }
@@ -554,6 +579,9 @@ class IceFlowVpnService : VpnService() {
         VpnController.setTraffic(TrafficSnapshot())
         val result = ResourceReleaseResult(requestId, failures.toList())
         VpnController.completeResourceRelease(requestId, result.failures)
+        val finishedAt = SystemClock.elapsedRealtime()
+        Log.i(TAG, "[TIMING] releaseResources closeTun=$closeTun stopCore=$stopXray: ${finishedAt - startedAt}ms " +
+            "(traffic=${trafficSavedAt - startedAt}ms forwarding=${forwardingStoppedAt - trafficSavedAt}ms remaining=${finishedAt - forwardingStoppedAt}ms)")
         return result
     }
     private suspend fun statsLoop() {

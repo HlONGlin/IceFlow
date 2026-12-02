@@ -24,6 +24,8 @@ internal object CoreVariantBridge {
 
     fun stop() = runtime.stop()
 
+    fun stopForReconnect() = runtime.stopForReconnect()
+
     fun prepareAssets(dir: String) = runtime.prepareAssets(dir)
 
     fun buildConfig(

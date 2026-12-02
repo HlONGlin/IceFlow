@@ -18,6 +18,7 @@ class MihomoRuntimeTest {
         override fun attach(fd: Int, mtu: Int) { events += "attach:$fd:$mtu"; failure?.let { throw it }; tun = true }
         override fun stopTun() { events += "stopTun"; tun = false }
         override fun stop() { events += "stop"; running = false }
+        override fun stopForReconnect() = stop()
         override fun coreRunning() = running
         override fun healthy() = running && tun
         override fun stats() = rawStats

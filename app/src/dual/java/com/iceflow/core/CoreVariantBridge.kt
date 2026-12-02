@@ -21,6 +21,8 @@ internal object CoreVariantBridge {
 
     fun stop() = XrayBridge.stop()
 
+    fun stopForReconnect() = stop()
+
     fun prepareAssets(dir: String) {
         XrayBridge.setAssetDir(dir)
         XrayBridge.setMphCacheDir(dir)

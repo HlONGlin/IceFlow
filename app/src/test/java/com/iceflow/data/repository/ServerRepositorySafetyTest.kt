@@ -5,6 +5,11 @@ import com.iceflow.data.model.LocalGroup
 import com.iceflow.data.model.ServerProfile
 import com.iceflow.data.model.ServerStore
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Rule
@@ -73,6 +78,43 @@ class ServerRepositorySafetyTest {
         val repository = ServerRepository(File(blockedParent, "servers.json"))
         assertThrows(java.io.IOException::class.java) { repository.addServers(listOf(node("unsaved"))) }
         assertTrue(repository.store.value.servers.isEmpty())
+    }
+
+    @Test fun failedSelectionWriteCanRetryWithoutChangingSelection() {
+        val file = File(temp.root, "servers.json")
+        val first = node("first")
+        val second = node("second")
+        val repository = ServerRepository(file)
+        repository.replace(ServerStore(servers = listOf(first, second), selectedId = first.id))
+        val writeObstacle = temp.newFolder("servers.json.bak.tmp")
+        val failure = CountDownLatch(1)
+        val logger = Logger.getLogger(ServerRepository::class.java.name)
+        val handler = object : Handler() {
+            override fun publish(record: LogRecord) {
+                if (record.thrown is java.io.IOException) failure.countDown()
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        logger.addHandler(handler)
+        try {
+            repository.select(second.id)
+            assertTrue("Expected a failed background write", failure.await(5, TimeUnit.SECONDS))
+            assertEquals(second.id, repository.store.value.selectedId)
+            assertEquals(first.id, Json.decodeFromString<ServerStore>(file.readText()).selectedId)
+
+            assertTrue(writeObstacle.delete())
+            repository.select(second.id)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            var savedSelection = Json.decodeFromString<ServerStore>(file.readText()).selectedId
+            while (savedSelection != second.id && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                savedSelection = Json.decodeFromString<ServerStore>(file.readText()).selectedId
+            }
+            assertEquals(second.id, savedSelection)
+        } finally {
+            logger.removeHandler(handler)
+        }
     }
 
     @Test fun trafficUpdatesRetainConcurrentNodeEdits() {

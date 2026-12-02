@@ -92,7 +92,6 @@ import kotlinx.coroutines.withContext
                      IceMenuItem(T("route.export"), Icons.Default.Send) { menu = false; clipboard?.setPrimaryClip(ClipData.newPlainText(routeTitle, RoutingRules.encode(settings.routingRules))); notice = String.format(copiedFormat, settings.routingRules.size) }
                      IceMenuItem(T("route.resources"), Icons.Default.Settings) { menu = false; resourcePage = true }
                      IceMenuItem(T("route.ruleSets"), Icons.Default.List) { menu = false; ruleSetPage = true }
-                     IceMenuItem(T("route.ruleSets"), Icons.Default.List) { menu = false; ruleSetPage = true }
                 }
             }
         }
@@ -168,18 +167,37 @@ import kotlinx.coroutines.withContext
     var error by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
     fun lines(value: String) = value.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-    val targetChoices = buildList {
-        add("action:PROXY" to T("route.targetProxy")); add("action:DIRECT" to T("route.targetDirect")); add("action:BLOCK" to T("route.targetBlock"))
-        store.servers.forEach { node ->
-            val id = "node:" + node.id
-            if (RoutingOutboundTargets.resolve(id, store) != null) add(id to (T("route.targetNode") + ": " + node.name))
+    val proxyLabel = T("route.targetProxy")
+    val directLabel = T("route.targetDirect")
+    val blockLabel = T("route.targetBlock")
+    val nodeLabel = T("route.targetNode")
+    val groupLabel = T("route.targetGroup")
+    val missingLabel = T("route.targetMissing")
+    val targetChoices = remember(
+        store.servers,
+        store.localGroups,
+        store.subscriptions,
+        initial.outboundTargetId,
+        proxyLabel,
+        directLabel,
+        blockLabel,
+        nodeLabel,
+        groupLabel,
+        missingLabel,
+    ) {
+        buildList {
+            add("action:PROXY" to proxyLabel); add("action:DIRECT" to directLabel); add("action:BLOCK" to blockLabel)
+            store.servers.forEach { node ->
+                val id = "node:" + node.id
+                if (RoutingOutboundTargets.resolve(id, store) != null) add(id to ("$nodeLabel: ${node.name}"))
+            }
+            (store.localGroups.map { it.id to it.name } + store.subscriptions.map { it.id to it.name }).forEach { (id, label) ->
+                val targetId = "group:" + id
+                if (RoutingOutboundTargets.resolve(targetId, store) != null) add(targetId to ("$groupLabel: $label"))
+            }
+            val exists = initial.outboundTargetId?.let { RoutingOutboundTargets.resolve(it, store) != null } ?: true
+            if (!exists) add(initial.outboundTargetId!! to ("$missingLabel: ${initial.outboundTargetId}"))
         }
-        (store.localGroups.map { it.id to it.name } + store.subscriptions.map { it.id to it.name }).forEach { (id, label) ->
-            val targetId = "group:" + id
-            if (RoutingOutboundTargets.resolve(targetId, store) != null) add(targetId to (T("route.targetGroup") + ": " + label))
-        }
-        val exists = initial.outboundTargetId?.let { RoutingOutboundTargets.resolve(it, store) != null } ?: true
-        if (!exists) add(initial.outboundTargetId!! to (T("route.targetMissing") + ": " + initial.outboundTargetId))
     }
     fun current(): RoutingRule {
         val selectedAction = target.takeIf { it.startsWith("action:") }?.removePrefix("action:")?.let(RouteAction::valueOf) ?: RouteAction.PROXY

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/config"
@@ -16,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
@@ -40,9 +42,10 @@ type engine struct {
 	selectedTag        string
 	baseUp, baseDown   int64
 	finalUp, finalDown int64
+	retiredResources   sync.WaitGroup
 	openTun            func(LC.Tun, int) (tunSession, error)
 	apply              func(*config.Config) error
-	shutdown           func() error
+	shutdown           func(retire func(io.Closer)) error
 	totals             func() (int64, int64)
 }
 
@@ -189,10 +192,8 @@ func (e *engine) prepare(text string) error {
 	listeners := cfg.Listeners
 	cfg.Listeners = nil
 	if err = e.apply(cfg); err != nil {
-		cleanup := e.shutdown()
-		for _, p := range cfg.Proxies {
-			cleanup = errors.Join(cleanup, p.Close())
-		}
+		cleanup := e.shutdown(nil)
+		cleanup = errors.Join(cleanup, closeProxies(cfg.Proxies))
 		return e.failed(fmt.Errorf("CORE_START_FAILED: apply config: %w", err), cleanup)
 	}
 	e.cfg = cfg
@@ -291,9 +292,24 @@ func Stop() error { return current.stop() }
 func (e *engine) stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.stopLocked()
+	err := e.stopLocked()
+	e.retiredResources.Wait()
+	return err
 }
-func (e *engine) stopLocked() error {
+
+// StopForReconnect shuts down forwarding and listeners before returning.
+// Old connections and proxies can finish closing after forwarding stops.
+func StopForReconnect() error { return current.stopForReconnect() }
+
+func (e *engine) stopForReconnect() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.release(true)
+}
+
+func (e *engine) stopLocked() error { return e.release(false) }
+
+func (e *engine) release(reconnect bool) error {
 	if e.cfg == nil && e.tun == nil {
 		return nil
 	}
@@ -309,8 +325,33 @@ func (e *engine) stopLocked() error {
 		errs = append(errs, in.Close())
 	}
 	e.listeners = nil
-	errs = append(errs, e.shutdown())
+	var retired []io.Closer
+	var retire func(io.Closer)
+	if reconnect {
+		retire = func(resource io.Closer) { retired = append(retired, resource) }
+	}
+	errs = append(errs, e.shutdown(retire))
+	if e.cfg != nil {
+		if reconnect {
+			for _, proxy := range e.cfg.Proxies {
+				retire(proxy)
+			}
+		} else {
+			errs = append(errs, closeProxies(e.cfg.Proxies))
+		}
+	}
 	e.cfg = nil
+	if len(retired) != 0 {
+		e.retiredResources.Add(1)
+		go func() {
+			defer e.retiredResources.Done()
+			for _, resource := range retired {
+				if err := resource.Close(); err != nil {
+					log.Warnln("Previous session cleanup failed: %v", err)
+				}
+			}
+		}()
+	}
 	err := errors.Join(errs...)
 	if err != nil {
 		e.lastError = "RESOURCE_CLEANUP_FAILED: " + err.Error()
@@ -347,15 +388,37 @@ func applyConfig(cfg *config.Config) error {
 	}
 	return nil
 }
-func shutdown() error {
+func shutdown(retire func(io.Closer)) error {
 	// executor.Shutdown only closes the singleton TUN; explicitly remove listeners and sessions too.
 	tunnel.OnSuspend()
 	var errs []error
-	statistic.DefaultManager.Range(func(c statistic.Tracker) bool { errs = append(errs, c.Close()); return true })
+	manager := statistic.DefaultManager
+	deadline := time.Now()
+	manager.Range(func(c statistic.Tracker) bool {
+		// Interrupt payload I/O before handing off any protocol-specific close handshake.
+		if retire != nil {
+			if conn, ok := c.(interface{ SetDeadline(time.Time) error }); ok && conn.SetDeadline(deadline) == nil {
+				manager.Leave(c)
+				retire(c)
+				return true
+			}
+		}
+		errs = append(errs, c.Close())
+		return true
+	})
+	connectionsStopped := time.Since(deadline)
 	listener.ReCreateSocks(0, tunnel.Tunnel)
 	listener.PatchInboundListeners(nil, tunnel.Tunnel, true)
 	executor.Shutdown()
-	for _, p := range tunnel.Proxies() {
+	if elapsed := time.Since(deadline); elapsed >= 250*time.Millisecond {
+		log.Warnln("Mihomo shutdown took %v (connections %v)", elapsed, connectionsStopped)
+	}
+	return errors.Join(errs...)
+}
+
+func closeProxies(proxies map[string]C.Proxy) error {
+	var errs []error
+	for _, p := range proxies {
 		errs = append(errs, p.Close())
 	}
 	return errors.Join(errs...)

@@ -102,6 +102,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -144,7 +145,6 @@ import com.iceflow.service.VpnState
 import com.iceflow.service.VpnErrorAction
 import com.iceflow.service.VpnErrorPresentation
 import com.iceflow.service.VpnEntryPoint
-import com.iceflow.core.XrayBridge
 import com.iceflow.ui.component.ShareNodeDialog
 import com.iceflow.ui.component.latencyColor
 import com.iceflow.ui.component.latencyText
@@ -176,8 +176,28 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
         vm.recoveryMessage?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     }
     val state by vm.vpnState.collectAsStateWithLifecycle()
-    val traffic by vm.traffic.collectAsStateWithLifecycle()
+    // Not delegated — WorkbenchPage receives State<TrafficSnapshot> and reads .value
+    // only inside ConnectionPanel, so traffic ticks don't recompose the whole page.
+    val trafficState = vm.traffic.collectAsStateWithLifecycle()
     val store by vm.store.collectAsStateWithLifecycle()
+    val sortedNodesByGroup = remember(store.servers, store.localSort, store.localGroups, store.subscriptions) {
+        buildMap<String?, List<ServerProfile>> {
+            val groupIds = buildList<String?> {
+                add(null)
+                addAll(store.orderedGroups.map { it.id })
+            }
+            groupIds.forEach { id ->
+                val nodes = store.servers.filter { server ->
+                    if (id == null) server.subscriptionId == null && server.groupId == null
+                    else server.groupId == id || server.subscriptionId == id
+                }
+                val sort = if (id == null) store.localSort else store.localGroups.firstOrNull { it.id == id }?.sort
+                    ?: store.subscriptions.firstOrNull { it.id == id }?.sort
+                    ?: GroupSort.ORIGINAL
+                put(id, sort.apply(nodes))
+            }
+        }
+    }
     val settings by vm.settings.collectAsStateWithLifecycle()
     val testing by vm.testing.collectAsStateWithLifecycle()
     val refreshing by vm.refreshingSubscriptions.collectAsStateWithLifecycle()
@@ -293,12 +313,12 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                transitionSpec = { fadeIn(tween(360)) togetherWith fadeOut(tween(300)) },
+                transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
                 label = "tab",
             ) { current ->
                 Box(Modifier.fillMaxSize()) {
                     when (current) {
-                        Tab.HOME -> WorkbenchPage(state, traffic, store, groupId, publicIp, settings.showPublicIp, testing, settings.showTrafficStats, onToggleVpn, vm::select, vm::testAll, vm::testOne, nodeTest, vm::delete, vm::updateServer, vm::moveServerToGroup, { shareNodeId = it.id }, { vm.importText(readClipboard(context), groupId) }, { text -> vm.importText(text, groupId) }, vm::refreshSubscriptions, vm::setGroupSort, vm::sortGroupByLatency, vm::dedupeServers, toast, connectionTest, vm::testRunningConnection, { selected -> groupId = selected; vm.selectGroup(selected) }, { protocol, page -> if (protocol != null) { newNodeProtocol = protocol; nodeEditorId = null; nodeEditorOpen = true } else { manualAddPage = requireNotNull(page); manualAddOpen = true } }, { server -> nodeEditorId = server.id; nodeEditorOpen = true }, bulkTest, vm::dismissBulkTest, vm::reorderServers, settings.showNodeLatency) { action ->
+                        Tab.HOME -> WorkbenchPage(state, trafficState, store, sortedNodesByGroup, groupId, publicIp, settings.showPublicIp, testing, settings.showTrafficStats, onToggleVpn, vm::select, vm::testAll, vm::testOne, nodeTest, vm::delete, vm::updateServer, vm::moveServerToGroup, { shareNodeId = it.id }, { vm.importText(readClipboard(context), groupId) }, { text -> vm.importText(text, groupId) }, vm::refreshSubscriptions, vm::setGroupSort, vm::sortGroupByLatency, vm::dedupeServers, toast, connectionTest, vm::testRunningConnection, { selected -> groupId = selected; vm.selectGroup(selected) }, { protocol, page -> if (protocol != null) { newNodeProtocol = protocol; nodeEditorId = null; nodeEditorOpen = true } else { manualAddPage = requireNotNull(page); manualAddOpen = true } }, { server -> nodeEditorId = server.id; nodeEditorOpen = true }, vm::reorderServers, settings.showNodeLatency) { action ->
                             when (action) {
                                 VpnErrorAction.REAUTHORIZE, VpnErrorAction.CONNECT -> onToggleVpn()
                                 VpnErrorAction.CHECK_NODE -> store.selected?.let { nodeEditorId = it.id; nodeEditorOpen = true }
@@ -309,7 +329,7 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
                         Tab.SUBS -> GroupsPage(store, groupId, { selected -> groupId = selected; vm.selectGroup(selected) }, refreshing, vm::refreshSubscriptions, vm::refreshSubscription, refreshingGroups, vm::saveGroup, vm::deleteLocalGroup, vm::deleteSubscription, { groupSettingsOpen = it }, vm::reorderGroups, vm::createGroupFromUngrouped, vm::deleteUngroupedServers, subscriptionLoad, vm::previewSubscription, vm::commitSubscriptionPreview, vm::dismissSubscriptionPreview, pendingGroupSettingsId, { pendingGroupSettingsId = null })
                         Tab.SETTINGS -> SettingsScreen(
                             settings = settings,
-                            xrayVersion = XrayBridge.version(),
+                            xrayVersion = vm.xrayVersion,
                             coreVersion = if (com.iceflow.core.RustBridge.isAvailable) "已集成" else null,
                             coreVariant = com.iceflow.core.CoreVariantBridge.variantName,
                             mihomoVersion = com.iceflow.core.CoreVariantBridge.coreVersionLabel,
@@ -424,8 +444,7 @@ private fun EmptyStateMessage(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-@Composable private fun WorkbenchPage(state: VpnState, traffic: TrafficSnapshot, store: ServerStore, groupId: String?, publicIp: PublicIpState, showPublicIp: Boolean, testing: Boolean, showTrafficStats: Boolean, onToggle: () -> Unit, onSelect: (String) -> Unit, onTest: () -> Unit, onTestOne: (ServerProfile) -> Unit, nodeTest: NodeTestState, onDelete: (String) -> Unit, onUpdate: (ServerProfile) -> Unit, onMove: (String, String?) -> Unit, onShare: (ServerProfile) -> Unit, onImportClipboard: () -> Unit, onImportText: (String) -> Unit, onRefreshSubs: () -> Unit, onSetGroupSort: (String?, GroupSort) -> Unit, onSortGroupByLatency: (String?) -> Unit, onDedupe: () -> Unit, toast: String?, connectionTest: ConnectionTestState, onTestConnection: () -> Unit, onSelectGroup: (String?) -> Unit, onAddNode: (Protocol?, ManualAddPage?) -> Unit, onEditNode: (ServerProfile) -> Unit, bulkTest: BulkTestState, dismissBulkTest: () -> Unit, onReorderNodes: (String?, List<String>) -> Unit, showNodeLatency: Boolean = false, onErrorAction: (VpnErrorAction) -> Unit) {
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+@Composable private fun WorkbenchPage(state: VpnState, trafficState: State<TrafficSnapshot>, store: ServerStore, sortedNodesByGroup: Map<String?, List<ServerProfile>>, groupId: String?, publicIp: PublicIpState, showPublicIp: Boolean, testing: Boolean, showTrafficStats: Boolean, onToggle: () -> Unit, onSelect: (String) -> Unit, onTest: () -> Unit, onTestOne: (ServerProfile) -> Unit, nodeTest: NodeTestState, onDelete: (String) -> Unit, onUpdate: (ServerProfile) -> Unit, onMove: (String, String?) -> Unit, onShare: (ServerProfile) -> Unit, onImportClipboard: () -> Unit, onImportText: (String) -> Unit, onRefreshSubs: () -> Unit, onSetGroupSort: (String?, GroupSort) -> Unit, onSortGroupByLatency: (String?) -> Unit, onDedupe: () -> Unit, toast: String?, connectionTest: ConnectionTestState, onTestConnection: () -> Unit, onSelectGroup: (String?) -> Unit, onAddNode: (Protocol?, ManualAddPage?) -> Unit, onEditNode: (ServerProfile) -> Unit, onReorderNodes: (String?, List<String>) -> Unit, showNodeLatency: Boolean = false, onErrorAction: (VpnErrorAction) -> Unit) {
     val panelVisibility = remember { MutableTransitionState(false) }
     var lastRunningState by remember { mutableStateOf<VpnState>(VpnState.Connecting) }
     val context = LocalContext.current
@@ -448,19 +467,15 @@ private fun EmptyStateMessage(text: String, modifier: Modifier = Modifier) {
             }
         }
     }
-    LaunchedEffect(state) { while (state is VpnState.Connected) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000) } }
     val selected = store.selected
     val running = state is VpnState.Connected || state is VpnState.Connecting || state is VpnState.WaitingNetwork
     LaunchedEffect(running) { panelVisibility.targetState = running }
     LaunchedEffect(state) { if (running) lastRunningState = state }
-    fun visibleNodes(id: String?, filter: String = query) = store.servers.filter { server ->
-        if (id == null) server.subscriptionId == null && server.groupId == null
-        else server.groupId == id || server.subscriptionId == id
-    }.let { servers ->
-        (if (id == null) store.localSort else store.localGroups.firstOrNull { it.id == id }?.sort
-            ?: store.subscriptions.firstOrNull { it.id == id }?.sort
-            ?: GroupSort.ORIGINAL).apply(servers)
-    }.filter { filter.isBlank() || it.name.contains(filter, true) || it.address.contains(filter, true) }
+    val filteredNodesByGroup = remember(sortedNodesByGroup, query) {
+        if (query.isBlank()) sortedNodesByGroup else sortedNodesByGroup.mapValues { (_, nodes) ->
+            nodes.filter { it.name.contains(query, true) || it.address.contains(query, true) }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -531,11 +546,22 @@ private fun EmptyStateMessage(text: String, modifier: Modifier = Modifier) {
                 VpnErrorBanner(error.presentation, { onErrorAction(error.presentation.action) }, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
             }
             if (searchOpen) OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), placeholder = { Text(T("home.searchPlaceholder")) }, singleLine = true, shape = RoundedCornerShape(12.dp))
-            val visibleGroups = if (visibleNodes(null, "").isEmpty()) store.orderedGroups else listOf(UngroupedGroup) + store.orderedGroups
+            // orderedGroups is a computed getter (returns a new list each call); cache it
+            // on its stable inputs so downstream remember keys don't thrash.
+            val orderedGroups = remember(store.localGroups, store.subscriptions, store.groupOrder) {
+                store.orderedGroups
+            }
+            val hasUngrouped = remember(store.servers, store.localGroups, store.subscriptions) {
+                store.servers.any { it.subscriptionId == null && it.groupId == null }
+            }
+            val ungroupedGroup = UngroupedGroup
+            val visibleGroups = remember(orderedGroups, hasUngrouped) {
+                if (!hasUngrouped) orderedGroups else listOf(ungroupedGroup) + orderedGroups
+            }
             if (visibleGroups.isEmpty()) EmptyStateMessage(T("home.empty"), Modifier.weight(1f))
             else GroupPager(visibleGroups, groupId?.takeIf { id -> visibleGroups.any { it.key == id } }, onSelectGroup, Modifier.weight(1f)) { group ->
                 val sorting = sortingKey == group.key
-                val nodes = if (sorting) visibleNodes(group.id, "") else visibleNodes(group.id)
+                val nodes = (if (sorting) sortedNodesByGroup else filteredNodesByGroup)[group.id].orEmpty()
                 if (sorting) Column(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(T("home.dragHint"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
@@ -559,11 +585,10 @@ private fun EmptyStateMessage(text: String, modifier: Modifier = Modifier) {
         ) {
             val panelState = if (!running) lastRunningState else state
             ConnectionPanel(
-                panelState,
-                traffic,
-                now,
-                connectionTest,
-                onTestConnection,
+                state = panelState,
+                trafficState = trafficState,
+                connectionTest = connectionTest,
+                onTest = onTestConnection,
                 onStopWaiting = {
                     VpnController.dispatchEntryAction(context, VpnEntryPoint.HOME, secondary = true)
                 },
@@ -644,9 +669,8 @@ private fun VpnErrorBanner(presentation: VpnErrorPresentation, onAction: () -> U
 
 @Composable internal fun ConnectionPanel(
     state: VpnState,
-    traffic: TrafficSnapshot,
-    now: Long,
-    test: ConnectionTestState,
+    trafficState: State<TrafficSnapshot>,
+    connectionTest: ConnectionTestState,
     onTest: () -> Unit,
     onStopWaiting: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -709,12 +733,22 @@ private fun VpnErrorBanner(presentation: VpnErrorPresentation, onAction: () -> U
     val connected = state is VpnState.Connected
     // 断开时不显示busy状态，让UI立即响应
     val busy = state == VpnState.Connecting
+    // now and traffic are read only inside this connected panel, so ticks don't
+    // propagate up to WorkbenchPage.
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(state) {
+        while (state is VpnState.Connected) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    val traffic = trafficState.value
     val panelColor by animateColorAsState(if (connected) MaterialTheme.colorScheme.primary else if (busy) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surface, tween(420), label = "panelColor")
     val textColor = if (connected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     val secondaryColor = if (connected) MaterialTheme.colorScheme.onPrimary.copy(alpha = .78f) else MaterialTheme.colorScheme.onSurfaceVariant
     Row(modifier.fillMaxWidth().padding(top = 8.dp).shadow(8.dp).background(panelColor)
-        .clickable(enabled = connected && !test.testing, onClick = {
-            android.util.Log.i("ConnectionPanel", "点击测速: connected=$connected, testing=${test.testing}")
+        .clickable(enabled = connected && !connectionTest.testing, onClick = {
+            android.util.Log.i("ConnectionPanel", "点击测速: connected=$connected, testing=${connectionTest.testing}")
             onTest()
         })
         .height(64.dp).padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -725,16 +759,16 @@ private fun VpnErrorBanner(presentation: VpnErrorPresentation, onAction: () -> U
         Spacer(Modifier.size(width = 76.dp, height = 1.dp))
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (test.testing) CircularProgressIndicator(Modifier.size(12.dp), color = textColor, strokeWidth = 1.5.dp)
+                if (connectionTest.testing) CircularProgressIndicator(Modifier.size(12.dp), color = textColor, strokeWidth = 1.5.dp)
                 Text(when {
                     !connected -> when (state) {
                         VpnState.WaitingNetwork -> T("state.waitingNetwork") + "…"
                         else -> T("state.connecting") + "…"
                     }
-                    test.testing -> T("connect.testing")
-                    test.latencyMs == null -> T("node.test.tap")
-                    test.latencyMs < 0 -> T("latency.timeout") + " · " + T("common.retry")
-                    else -> "${test.latencyMs} ms"
+                    connectionTest.testing -> T("connect.testing")
+                    connectionTest.latencyMs == null -> T("node.test.tap")
+                    connectionTest.latencyMs < 0 -> T("latency.timeout") + " · " + T("common.retry")
+                    else -> "${connectionTest.latencyMs} ms"
                 }, color = textColor, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1)
             }
             Text(if (connected) formatDuration(now - (state as VpnState.Connected).since) else T("common.pleaseWait"), color = secondaryColor, style = MaterialTheme.typography.labelSmall)

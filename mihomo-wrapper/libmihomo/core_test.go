@@ -2,11 +2,14 @@ package libmihomo
 
 import (
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/config"
+	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 )
 
@@ -35,7 +38,7 @@ func fakeEngine(events *[]string, device *fakeTun) *engine {
 			return device, nil
 		},
 		apply:    func(*config.Config) error { *events = append(*events, "apply"); return nil },
-		shutdown: func() error { *events = append(*events, "shutdown"); return nil },
+		shutdown: func(func(io.Closer)) error { *events = append(*events, "shutdown"); return nil },
 		totals:   func() (int64, int64) { return 50, 80 },
 	}
 }
@@ -88,11 +91,57 @@ func TestStartupOrderAndStopIdempotence(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+type slowClosingProxy struct {
+	C.Proxy
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (p *slowClosingProxy) Close() error {
+	close(p.started)
+	<-p.unblock
+	return nil
+}
+
+func TestReconnectCanStartWhilePreviousProxyCloses(t *testing.T) {
+	var events []string
+	oldTun := &fakeTun{}
+	e := fakeEngine(&events, oldTun)
+	if err := e.start(minimalConfig, 42); err != nil {
+		t.Fatal(err)
+	}
+	oldProxy := &slowClosingProxy{started: make(chan struct{}), unblock: make(chan struct{})}
+	defer close(oldProxy.unblock)
+	e.cfg.Proxies["retired"] = oldProxy
+	stopped := make(chan error, 1)
+	go func() { stopped <- e.stopForReconnect() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reconnect waited for the retired proxy")
+	}
+	if !oldTun.closed || e.cfg != nil || e.tun != nil || events[len(events)-1] != "shutdown" {
+		t.Fatal("reconnect left the old forwarding resources running")
+	}
+	select {
+	case <-oldProxy.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retired proxy was not closed")
+	}
+	if err := e.prepare(minimalConfig); err != nil {
+		t.Fatalf("new configuration could not start: %v", err)
+	}
+}
+
 func TestPrimaryStartFailureSurvivesCleanupFailure(t *testing.T) {
 	var events []string
 	e := fakeEngine(&events, &fakeTun{})
 	e.openTun = func(LC.Tun, int) (tunSession, error) { return nil, errors.New("primary TUN startup failure") }
-	e.shutdown = func() error { return errors.New("secondary cleanup failure") }
+	e.shutdown = func(func(io.Closer)) error { return errors.New("secondary cleanup failure") }
 	err := e.start(minimalConfig, 42)
 	if err == nil || !strings.HasPrefix(err.Error(), "CORE_START_FAILED: start TUN: primary TUN startup failure") || !strings.Contains(err.Error(), "cleanup: secondary cleanup failure") {
 		t.Fatal(err)
