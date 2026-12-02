@@ -111,7 +111,11 @@ object ShareLinkParser {
             }
             else -> error("Unsupported share protocol")
         }
-        add("type", profile.network); add("headerType", profile.headerType); add("host", profile.host); add("path", profile.path); add("serviceName", profile.serviceName); add("security", profile.tls); add("sni", profile.sni); add("alpn", profile.alpn); add("fp", profile.fingerprint); add("pbk", profile.publicKey); add("sid", profile.shortId); add("spx", profile.spiderX); if (profile.supportX25519Mlkem768) add("x25519mlkem768", "1"); if (profile.allowInsecure) add("allowInsecure", "1")
+        add("type", profile.network); add("headerType", profile.headerType); add("host", profile.host); add("path", profile.path)
+        add("serviceName", profile.serviceName); add("security", profile.tls); add("sni", profile.sni); add("alpn", profile.alpn)
+        add("fp", profile.fingerprint); add("pbk", profile.publicKey); add("sid", profile.shortId); add("spx", profile.spiderX)
+        if (profile.supportX25519Mlkem768) add("support-x25519mlkem768", "true")
+        if (profile.allowInsecure) add("allowInsecure", "1")
         val auth = if (profile.protocol == Protocol.VLESS) profile.uuid else profile.password
         val scheme = if (profile.protocol == Protocol.VLESS) "vless" else "trojan"
         val queryText = query.entries.joinToString("&") { "${it.key}=${java.net.URLEncoder.encode(it.value, "UTF-8").replace("+", "%20")}" }
@@ -186,7 +190,7 @@ object ShareLinkParser {
             fingerprint = q("fp"),
             publicKey = q("pbk"),
             shortId = q("sid"),
-            supportX25519Mlkem768 = q("x25519mlkem768") == "1",
+            supportX25519Mlkem768 = parseBooleanOption(query, "support-x25519mlkem768", "x25519mlkem768"),
             spiderX = q("spx"),
             allowInsecure = q("allowInsecure") == "1" || q("insecure") == "1",
         )
@@ -251,6 +255,11 @@ object ShareLinkParser {
         query.split('&')
             .filter { it.isNotEmpty() }
             .associate { urlDecode(it.substringBefore('=')) to urlDecode(it.substringAfter('=', "")) }
+
+    private fun parseBooleanOption(query: Map<String, String>, key: String, legacyKey: String): Boolean {
+        val value = query[key] ?: return query[legacyKey] == "1"
+        return value.equals("true", ignoreCase = true) || value == "1"
+    }
 
     private fun urlDecode(value: String): String = try {
         // 分享链接中的 '+' 通常是字面量，不当作空格

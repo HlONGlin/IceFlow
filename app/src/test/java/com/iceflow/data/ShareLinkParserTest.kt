@@ -2,6 +2,7 @@ package com.iceflow.data
 
 import com.iceflow.data.model.Protocol
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -54,10 +55,21 @@ class ShareLinkParserTest {
     @Test
     fun `parse and encode vless reality post quantum option`() {
         val link = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443" +
-            "?security=reality&pbk=PUBKEY&sid=ab12&x25519mlkem768=1#Reality"
+            "?security=reality&pbk=PUBKEY&sid=ab12&support-x25519mlkem768=true#Reality"
         val parsed = ShareLinkParser.parse(link)!!
         assertTrue(parsed.supportX25519Mlkem768)
-        assertTrue(ShareLinkParser.encodeV2rayN(parsed).contains("x25519mlkem768=1"))
+        val exported = ShareLinkParser.encodeV2rayN(parsed)
+        assertTrue(exported.contains("support-x25519mlkem768=true"))
+        assertTrue(ShareLinkParser.parse(exported)!!.supportX25519Mlkem768)
+    }
+
+    @Test
+    fun `parse legacy reality post quantum option and explicit standard false`() {
+        val base = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&"
+        assertTrue(ShareLinkParser.parse(base + "x25519mlkem768=1#legacy")!!.supportX25519Mlkem768)
+        assertTrue(ShareLinkParser.parse(base + "support-x25519mlkem768=1#standard")!!.supportX25519Mlkem768)
+        assertTrue(ShareLinkParser.parse(base + "support-x25519mlkem768=TrUe#standard")!!.supportX25519Mlkem768)
+        assertFalse(ShareLinkParser.parse(base + "support-x25519mlkem768=false&x25519mlkem768=1#off")!!.supportX25519Mlkem768)
     }
 
     @Test

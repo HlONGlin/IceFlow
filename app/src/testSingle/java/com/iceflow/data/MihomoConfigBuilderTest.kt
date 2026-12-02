@@ -141,6 +141,13 @@ class MihomoConfigBuilderTest {
         val reality = out(base.copy(tls = "reality", publicKey = "key", supportX25519Mlkem768 = true)).getValue("reality-opts").jsonObject
         assertEquals(JsonPrimitive(true), reality["support-x25519mlkem768"])
     }
+    @Test fun importedRealityPostQuantumOptionReachesMihomoConfig() {
+        val profile = ShareLinkParser.parse(
+            "vless://00112233-4455-6677-8899-aabbccddeeff@example.com:443?security=reality&pbk=key&sid=ab&support-x25519mlkem768=true"
+        )!!
+        val reality = out(profile).getValue("reality-opts").jsonObject
+        assertEquals(JsonPrimitive(true), reality["support-x25519mlkem768"])
+    }
     @Test fun unsupportedAlterIdRejected() { rejected("alterId") { out(base.copy(protocol = Protocol.VMESS, alterId = 1)) } }
     @Test fun nonVlessXhttpRejected() { rejected("network") { out(base.copy(protocol = Protocol.VMESS, network = "xhttp")) } }
     @Test fun tcpHttpHeaderRejected() { rejected("headerType") { out(base.copy(headerType = "http")) } }
