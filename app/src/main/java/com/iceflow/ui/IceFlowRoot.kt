@@ -330,10 +330,11 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
                         Tab.SETTINGS -> SettingsScreen(
                             settings = settings,
                             xrayVersion = vm.xrayVersion,
-                            coreVersion = if (com.iceflow.core.RustBridge.isAvailable) "已集成" else null,
+                            coreVersion = vm.coreVersion,
                             coreVariant = com.iceflow.core.CoreVariantBridge.variantName,
                             mihomoVersion = com.iceflow.core.CoreVariantBridge.coreVersionLabel,
                             appVersion = vm.appVersion,
+                            coreDisplayName = vm.coreDisplayName,
                             onUpdate = vm::updateSettings,
                             onOpenLogs = { vm.cleanOldLogs(); logsOpen = true },
                             onOpenBackup = { backupOpen = true },

@@ -21,6 +21,22 @@ internal object CoreVariantBridge {
     private val runtime = MihomoRuntime()
     val isReady: Boolean get() = runtime.isReady
     val stopFailureName: String get() = "Core"
+    val supportsMieruProtobuf: Boolean get() = false
+
+    fun registerVpnService(service: android.net.VpnService?) = Unit
+
+    fun onNetworkChange() = Unit
+
+    fun connectedProxyAuth(settings: AppSettings, tunnelAuth: Pair<String, String>): Pair<String, String> = tunnelAuth
+
+    fun validateRoutingAsset(path: String, name: String) {
+        val file = java.io.File(path)
+        require(file.isFile && file.length() > 0) { "路由资源文件无效：$name" }
+    }
+
+    fun normalizeMieruLink(link: String): String {
+        throw UnsupportedOperationException("Mieru protobuf links are not supported in single-core build")
+    }
 
     fun stop() = runtime.stop()
 

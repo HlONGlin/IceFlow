@@ -118,6 +118,7 @@ class IceFlowVpnService : VpnService() {
     @OptIn(FlowPreview::class)
     override fun onCreate() {
         super.onCreate()
+        CoreVariantBridge.registerVpnService(this)
         Log.i(TAG, "[TIMING] service.onCreate")
         AppLog.write(this, "INFO", "[计时] service.onCreate")
         scope.launch {
@@ -194,6 +195,7 @@ class IceFlowVpnService : VpnService() {
             val error = VpnFailurePolicy.afterCleanup(primaryError, release.succeeded)
             if (error == null) VpnController.setState(VpnState.Idle) else publishError(error)
         }
+        CoreVariantBridge.registerVpnService(null)
         super.onDestroy()
     }
 
@@ -247,7 +249,8 @@ class IceFlowVpnService : VpnService() {
             }
             is Command.Available -> if (networks.add(command.network) && desiredRunning) {
                 resetRetry()
-                // 网络恢复时快速重连，尽量复用 xray-core
+                // 网络恢复时通知核心刷新 DNS 与出站状态，尽量复用核心
+                runCatching { CoreVariantBridge.onNetworkChange() }
                 val container = (application as IceFlowApp).container
                 val sameNode = container.servers.selected?.id == activeServerId
                 releaseResources(closeTun = false, stopXray = !sameNode)
@@ -256,6 +259,7 @@ class IceFlowVpnService : VpnService() {
             }
             is Command.Lost -> if (networks.remove(command.network) && desiredRunning) {
                 resetRetry()
+                runCatching { CoreVariantBridge.onNetworkChange() }
                 val container = (application as IceFlowApp).container
                 val sameNode = container.servers.selected?.id == activeServerId
                 releaseResources(closeTun = false, stopXray = !sameNode)
@@ -464,7 +468,8 @@ class IceFlowVpnService : VpnService() {
             persistedUp = 0
             persistedDown = 0
             persistedAt = SystemClock.elapsedRealtime()
-            val connectedState = VpnState.Connected(profile.name, System.currentTimeMillis(), tunnelPort, tunnelUser, tunnelPass, profile.id)
+            val (connectedUser, connectedPass) = CoreVariantBridge.connectedProxyAuth(settings, tunnelUser to tunnelPass)
+            val connectedState = VpnState.Connected(profile.name, System.currentTimeMillis(), tunnelPort, connectedUser, connectedPass, profile.id)
             val nextState = VpnNetworkPolicy.stateAfterStartup(connectedState, hasUnderlyingNetworkAtStart)
             VpnController.setState(nextState)
             if (nextState is VpnState.Connected) {

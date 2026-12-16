@@ -3,10 +3,8 @@ package com.iceflow.ui
 import android.app.Application
 import com.iceflow.BuildConfig
 import com.iceflow.IceFlowApp
-import com.iceflow.core.RustBridge
 import com.iceflow.core.ConnectionProbe
 import com.iceflow.core.CoreVariantBridge
-import com.iceflow.core.XrayBridge
 import com.iceflow.data.BackupCodec
 import com.iceflow.data.BoundedTextReader
 import com.iceflow.data.DeepLinkError
@@ -151,8 +149,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     val appVersion: String = BuildConfig.VERSION_NAME
-    val xrayVersion: String? by lazy { XrayBridge.version() }
-    val coreVersion: String? by lazy { RustBridge.version() }
+    val coreDisplayName: String get() = CoreVariantBridge.coreDisplayName
+    val coreVersion: String? by lazy { CoreVariantBridge.coreVersionLabel }
+    val xrayVersion: String? get() = null
     private val _connectionTest = MutableStateFlow(ConnectionTestState())
     val connectionTest = _connectionTest.asStateFlow()
     private var connectionTestJob: Job? = null

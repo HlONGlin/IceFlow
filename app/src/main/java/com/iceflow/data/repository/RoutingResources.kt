@@ -1,7 +1,7 @@
 package com.iceflow.data.repository
 
 import android.content.Context
-import com.iceflow.core.XrayBridge
+import com.iceflow.core.CoreVariantBridge
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -32,10 +32,8 @@ class RoutingResources(private val context: Context) {
             }
             installed = true
         }
-        if (XrayBridge.isAvailable) {
-            XrayBridge.setAssetDir(context.filesDir.absolutePath)
-            // 域匹配器缓存目录：与 geo 数据库同目录，保证 geosite 更新时缓存自动失效
-            XrayBridge.setMphCacheDir(context.filesDir.absolutePath)
+        if (CoreVariantBridge.isReady) {
+            CoreVariantBridge.prepareAssets(context.filesDir.absolutePath)
         }
     }
 
@@ -61,7 +59,7 @@ class RoutingResources(private val context: Context) {
                     while (true) { val n = input.read(buffer); if (n < 0) break; size += n; check(size <= 64L * 1024 * 1024) { "资源不能超过 64 MiB" }; out.write(buffer, 0, n) }
                 } }
             } finally { connection.disconnect() }
-            XrayBridge.validateRoutingAsset(tmp.absolutePath, name)
+            CoreVariantBridge.validateRoutingAsset(tmp.absolutePath, name)
             check(tmp.renameTo(File(context.filesDir, name))) { "替换路由资源失败" }
             prefs.edit().putString(name, source.trim()).putLong("updated:$name", System.currentTimeMillis()).apply()
         } finally { tmp.delete() }

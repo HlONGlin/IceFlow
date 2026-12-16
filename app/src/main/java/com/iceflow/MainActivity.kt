@@ -16,7 +16,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
-import com.iceflow.core.XrayBridge
+import com.iceflow.core.CoreVariantBridge
 import com.iceflow.data.DeepLinkParser
 import com.iceflow.service.VpnController
 import com.iceflow.service.VpnEntryPoint
@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(Intent.EXTRA_TEXT)
         intent.clipData = null
         intent.data = null
-        vm.submitDeepLink(DeepLinkParser.parse(payload, supportsMieruProtobuf = XrayBridge.isAvailable))
+        vm.submitDeepLink(DeepLinkParser.parse(payload, supportsMieruProtobuf = CoreVariantBridge.supportsMieruProtobuf))
     }
 
     /** content:// 的显示名，用于校验配置文件扩展名。 */

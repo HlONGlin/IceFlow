@@ -336,6 +336,7 @@ fun SettingsScreen(
     coreVariant: String,
     mihomoVersion: String?,
     appVersion: String,
+    coreDisplayName: String = if (coreVariant == "single") "mihomo" else "IceCore",
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onOpenLogs: () -> Unit = {},
     onOpenBackup: () -> Unit = {},
@@ -589,12 +590,10 @@ fun SettingsScreen(
             }
             RowDivider()
             if (coreVariant == "single") {
-                // single 仅使用 mihomo 单核，不展示 xray-core 与 Rust 双核信息
+                // single 仅使用 mihomo 单核，不展示其他核心信息
                 InfoRow("mihomo", mihomoVersion ?: T("settings.notIntegrated"))
             } else {
-                InfoRow("xray-core", xrayVersion ?: T("settings.notIntegrated"))
-                RowDivider()
-                InfoRow(T("settings.rustCore"), coreVersion ?: T("settings.notIntegrated"))
+                InfoRow(coreDisplayName, coreVersion ?: T("settings.notIntegrated"))
             }
         }
     }

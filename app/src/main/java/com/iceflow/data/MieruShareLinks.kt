@@ -1,6 +1,6 @@
 package com.iceflow.data
 
-import com.iceflow.core.XrayBridge
+import com.iceflow.core.CoreVariantBridge
 import com.iceflow.data.model.Protocol
 import com.iceflow.data.model.ServerProfile
 import java.net.URI
@@ -16,7 +16,7 @@ internal object MieruShareLinks {
     fun parseMany(link: String): List<ServerProfile> {
         if (link.startsWith("mieru://", ignoreCase = true)) {
             // Full links contain protobuf, not JSON or a user@host URI. Use the upstream codec.
-            val normalized = XrayBridge.normalizeMieruLink("mieru://" + link.substringAfter("://"))
+            val normalized = CoreVariantBridge.normalizeMieruLink("mieru://" + link.substringAfter("://"))
             return normalized.lineSequence().filter(String::isNotBlank).flatMap { parseSimple(it).asSequence() }.toList()
         }
         return parseSimple(link)

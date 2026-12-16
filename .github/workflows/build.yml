@@ -39,35 +39,29 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - name: Rust tests
-        working-directory: native/rust-core
-        run: cargo test
+      - name: IceCore & Rust bridge tests
+        run: |
+          (cd native/icecore && cargo test)
+          (cd native/rust-core && cargo test)
 
-      - name: Build Rust core
+      - name: Build IceCore Rust native libraries
         run: |
           cargo install cargo-ndk --locked
           bash native/rust-core/build-android.sh
 
       - name: Remove Rust build intermediates
         run: |
-          rm -rf native/rust-core/target
+          rm -rf native/rust-core/target native/icecore/target
           df -h /
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: native/xray-wrapper/go.mod
-          cache-dependency-path: native/xray-wrapper/go.sum
-
-      - name: Go tests
-        working-directory: native/xray-wrapper
-        run: go test ./...
+          go-version-file: mihomo-wrapper/go.mod
+          cache-dependency-path: mihomo-wrapper/go.sum
 
       - name: Build mihomo AAR
         run: bash mihomo-wrapper/build-aar.sh
-
-      - name: Build xray-core AAR
-        run: bash native/xray-wrapper/build-aar.sh
 
       - name: Free Go build cache before Android builds
         run: |

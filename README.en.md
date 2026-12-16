@@ -4,12 +4,13 @@
 
 # IceFlow
 
-**A modern Android proxy client · dual and single core variants**
+**A modern Android proxy client · Pure-Rust IceCore & Mihomo core editions**
 
 <p>
   <a href="https://github.com/HlONGlin/IceFlow/releases/latest"><img src="https://img.shields.io/github/v/release/HlONGlin/IceFlow?display_name=tag&style=flat-square&color=1677FF" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Kotlin-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin">
+  <img src="https://img.shields.io/badge/Rust-IceCore-F74C00?style=flat-square&logo=rust&logoColor=white" alt="Rust IceCore">
   <img src="https://img.shields.io/badge/Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose">
 </p>
 
@@ -19,33 +20,46 @@
 
 ---
 
-IceFlow is an Android proxy client built with Jetpack Compose. It combines node and subscription management, rule-based routing, and automatic recovery after network interruptions. The dual and single variants share the same UI, subscription and routing features, with APKs for multiple device architectures.
+IceFlow is an Android proxy client built with Jetpack Compose. Starting with `v0.2.0.1`, it offers two core editions sharing the same UI, subscription, and routing experience: **IceCore** (pure-Rust core shipped on the `dual` upgrade channel for seamless in-place updates) and **Mihomo** (`single` channel).
 
-**Release** `v0.1.5.5` · **Version code** `117` · **Android** 8.0+
+**Release** `v0.2.0.1` · **Version code** `201` · **Android** 8.0+
 
 ## Downloads
 
-| Variant | Core | Download |
+| Edition (Update Channel) | Core | Download |
 | --- | --- | --- |
-| **single** | Mihomo | [Universal APK](https://github.com/HlONGlin/IceFlow/releases/download/v0.1.5.5/IceFlow-0.1.5.5-single-universal-release.apk) |
-| **dual** | Xray + Mihomo + Rust TUN | [Universal APK](https://github.com/HlONGlin/IceFlow/releases/download/v0.1.5.5/IceFlow-0.1.5.5-dual-universal-release.apk) |
+| **IceCore (`dual` channel)** | Pure-Rust IceCore (18 protocols + native TUN) | [Universal APK](https://github.com/HlONGlin/IceFlow/releases/download/v0.2.0.1/IceFlow-0.2.0.1-dual-universal-release.apk) |
+| **Mihomo (`single` channel)** | Mihomo | [Universal APK](https://github.com/HlONGlin/IceFlow/releases/download/v0.2.0.1/IceFlow-0.2.0.1-single-universal-release.apk) |
 
-The [v0.1.5.5 release](https://github.com/HlONGlin/IceFlow/releases/tag/v0.1.5.5) also offers `arm64-v8a`, `armeabi-v7a` and `x86_64` packages. Choose the universal APK if you are unsure which architecture your device uses. The signing certificate is unchanged, so you can update an existing release install without losing app data.
+> Existing `dual` (Xray + Mihomo + Rust TUN) users automatically upgrade in-place to **IceCore** via the in-app updater or by installing the `dual` channel APK, preserving all nodes, subscriptions, routing rules, and settings.
 
-[SHA256SUMS.txt](https://github.com/HlONGlin/IceFlow/releases/download/v0.1.5.5/SHA256SUMS.txt) · [Build manifest](https://github.com/HlONGlin/IceFlow/releases/download/v0.1.5.5/ARTIFACT_MANIFEST.json)
+The [v0.2.0.1 release](https://github.com/HlONGlin/IceFlow/releases/tag/v0.2.0.1) also offers `arm64-v8a`, `armeabi-v7a` and `x86_64` packages. Choose the universal APK if you are unsure which architecture your device uses. The signing certificate is unchanged, so you can update an existing release install without losing app data.
 
-### What's New in v0.1.5.5
+### What's New in v0.2.0.1
+
+- **Pure-Rust IceCore Engine**: Replaces the legacy `dual` Xray + Mihomo + tun2proxy stack with a single native Rust library (`libiceflow_core.so`), eliminating the local SOCKS5 loopback hop and Go runtime overhead, shrinking the signed `arm64-v8a` APK to ~**13.2 MB**.
+- **Network Stack & Protocol Upgrades**: Powered by `smoltcp 0.14` with TCP CUBIC congestion control, an event-driven zero-idle-wakeup TUN loop, stale FakeIP SNI/Host auto-recovery, on-demand GeoSite/GeoIP loading, 18+ proxy protocols, post-quantum `X25519MLKEM768` REALITY, per-outbound traffic telemetry, and concurrent connected-session node delay testing.
+- **Mihomo Edition Preserved**: Continues maintaining the `single` Mihomo build alongside IceCore for users who prefer the Clash/Mihomo ecosystem.
+- **Standardized App Icon**: Refreshed adaptive launcher icons across all densities with balanced proportions and updated previews.
+- **Seamless In-Place Upgrade**: Keeps the `dual` release channel and signing key so existing `dual` users update directly to `v0.2.0.1` without losing data.
+
+<details>
+<summary>Previous Releases (v0.1.5.5 / v0.1.5.4)</summary>
+
+#### v0.1.5.5
 
 - Set the VPN MTU under **Settings → DNS & Network** in both variants. The range is 1280–1500 bytes and the default is 1500. Saving a new value reconnects an active VPN.
 - Changing the app's text size keeps the current VPN session connected.
 - The single variant no longer adds duplicate brackets when dialing IPv6 addresses from manual or Clash-imported nodes.
 
-### What's New in v0.1.5.4
+#### v0.1.5.4
 
 - The dual variant enables IPv6 dialing in its embedded Mihomo adapter and accepts bracketed IPv6 server addresses in Clash profiles.
 - In dual rule mode, the domestic resolver handles matching domains. Embedded adapters use HTTPS for the default remote resolver and TCP for other remote DNS IP addresses.
 - The single variant accepts AnyTLS nodes with a boolean `tls` field in Clash subscriptions, preventing the “node or subscription configuration invalid” error.
 - See the [v0.1.5.3 change log](docs/CHANGELOG-v0.1.5.3.md#english) for the previous release.
+
+</details>
 
 ## App Module Preview
 
@@ -108,27 +122,31 @@ External node imports show a review step first. Confirming adds the entry to the
 
 | Area | Capabilities |
 | --- | --- |
-| Protocols | VMess, VLESS with Reality, Trojan, Shadowsocks, Mieru, Hysteria/Hysteria2, TUIC, WireGuard, SSR, HTTP, SOCKS, AnyTLS and Sudoku |
+| Protocols | VLESS (Reality / post-quantum `X25519MLKEM768` / XHTTP), VMess, Trojan, Shadowsocks, Mieru, Hysteria / Hysteria2, TUIC, WireGuard, AnyTLS, ShadowTLS, Snell, SSH, MASQUE, SSR, Sudoku, HTTP and SOCKS (availability depends on selected core) |
 | Import | Clash YAML, QR codes, HTTPS subscriptions, node links, deep links and config files |
-| Routing | Rule-based routing, per-app proxy, DNS routing, IPv6, proxy chains and rule-specific outbound selection |
-| Management | Node groups, subscription updates, batch import, latency tests, traffic statistics, backup and restore |
-| Experience | Material Design 3, dark mode, themes, responsive layout and automatic network recovery |
+| Routing | Rule-based routing, on-demand GeoSite/GeoIP loading, per-app proxy, FakeIP with SNI/Host recovery, DNS routing, IPv6, proxy chains and rule-specific outbound selection |
+| Management | Node groups, subscription updates, batch import, concurrent connected-session latency tests, per-outbound traffic telemetry, backup and restore |
+| Experience | Material Design 3, dark mode, themes, responsive layout, network-change self-healing and automatic recovery |
 
-## Core Variants
+## Core Editions Comparison
 
-- **dual** packages xray, mihomo and the Rust TUN layer.
-- **single** packages mihomo only.
+| Aspect | IceCore (`dual` channel) | Mihomo (`single` channel) |
+| --- | --- | --- |
+| Core Engine | Self-developed pure-Rust single library (`libiceflow_core.so`) | Mihomo (Go / gomobile AAR) |
+| TUN Stack | Native `smoltcp 0.14` (CUBIC) + event-driven `AsyncFd` TUN, zero local loopback hop | Built-in Mihomo TUN |
+| Highlights | Post-quantum `X25519MLKEM768` REALITY, connected-session latency probes, zero-idle-wakeup standby, native `mieru://` Protobuf decoding | Full Clash / Mihomo ecosystem compatibility |
+| Update Channel | `dual` (direct in-place upgrade for legacy dual installs) | `single` |
 
-Both variants share the app UI, node management, subscriptions and routing. The app clearly reports capabilities that depend on a particular core.
+Both editions share the app UI, node management, subscriptions and routing experience. Capabilities specific to a core are clearly indicated in the app.
 
 ## Connection Flow
 
 ~~~mermaid
 flowchart TB
     UI["Jetpack Compose UI"] --> VPN["Android VpnService / TUN"]
-    VPN --> DUAL["dual · xray + mihomo + Rust TUN"]
-    VPN --> SINGLE["single · mihomo"]
-    DUAL --> ROUTE["Protocol handling and routing"]
+    VPN --> DUAL["dual channel · IceCore (Pure Rust + Native TUN)"]
+    VPN --> SINGLE["single channel · Mihomo"]
+    DUAL --> ROUTE["Rule routing / DNS / Outbound protocols"]
     SINGLE --> ROUTE
     ROUTE --> SERVER["Remote proxy server"]
 ~~~
@@ -153,7 +171,7 @@ External imports show a confirmation dialog first. Nothing is written and no con
 | Node links | `vmess://`, `vless://`, `trojan://`, `ss://`, `ssr://`, `hysteria2://`, `hy2://`, `tuic://`, `wireguard://`, `anytls://`, `mierus://` |
 | Config files | Open `.yaml`, `.yml`, `.json` or `.txt` from a file manager (4 MiB limit) |
 
-Subscriptions require HTTPS. Duplicate URLs are not added twice. Full `mieru://` Protobuf links require the dual variant.
+Subscriptions require HTTPS. Duplicate URLs are not added twice. Full `mieru://` Protobuf links are natively decoded by the IceCore (`dual` channel) edition.
 
 <details>
 <summary><b>Build from Source</b></summary>
@@ -161,18 +179,18 @@ Subscriptions require HTTPS. Duplicate URLs are not added twice. Full `mieru://`
 ### Requirements
 
 - JDK 17
-- Android SDK 36 and NDK
-- Rust with `cargo-ndk`
-- Go 1.26+
+- Android SDK 36 and NDK (NDK 28+ recommended)
+- Rust, `cargo-ndk`, and CMake (required for `dual` / IceCore)
+- Go 1.26+ (required only for `single` / Mihomo)
 
 ### Project Structure
 
 | Directory | Purpose |
 | --- | --- |
-| `app/` | Android app, Compose UI and VPN service |
-| `native/rust-core/` | Rust TUN forwarding layer used by dual |
-| `native/xray-wrapper/` | xray gomobile wrapper used by dual |
-| `mihomo-wrapper/` | mihomo gomobile wrapper used by single |
+| `app/` | Android app, Compose UI, VPN service and core variant bridges |
+| `native/icecore/` | Self-developed pure-Rust IceCore engine crate (`dual` channel) |
+| `native/rust-core/` | Android JNI bridge for IceCore producing `libiceflow_core.so` |
+| `mihomo-wrapper/` | Mihomo gomobile wrapper (`single` channel) |
 | `docs/` | Architecture, quick start and design notes |
 
 ### Release Signing
@@ -189,15 +207,12 @@ $env:ICEFLOW_KEY_PASSWORD="key_password"
 ### Windows
 
 ~~~powershell
-# Rust TUN layer, dual only
+# Pure-Rust IceCore + JNI native library (dual channel)
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk
 .\native\rust-core\build-android.ps1
 
-# xray AAR, dual only
-.\native\xray-wrapper\build-aar.ps1
-
-# mihomo AAR, single
+# Mihomo AAR (single channel)
 .\mihomo-wrapper\build-aar.ps1
 
 # Unit tests and debug APKs
@@ -207,11 +222,15 @@ cargo install cargo-ndk
 ### Linux / macOS
 
 ~~~bash
+# Pure-Rust IceCore + JNI native library (dual channel)
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk
 ./native/rust-core/build-android.sh
-./native/xray-wrapper/build-aar.sh
+
+# Mihomo AAR (single channel)
 ./mihomo-wrapper/build-aar.sh
+
+# Unit tests and debug APKs
 ./gradlew testDualDebugUnitTest testSingleDebugUnitTest assembleDualDebug assembleSingleDebug
 ~~~
 
@@ -222,17 +241,18 @@ cargo install cargo-ndk
 <details>
 <summary><b>Testing and Validation</b></summary>
 
-- app/src/test and app/src/testSingle: JVM unit tests for dual and single.
-- app/src/androidTest: Android instrumentation tests.
-- `native/rust-core/`: Rust unit tests (`cargo test`).
-- `mihomo-wrapper/` and `native/xray-wrapper/`: Go unit tests (run `go test ./...` in each directory).
+- `app/src/test`, `app/src/testDual` and `app/src/testSingle`: JVM unit tests for shared, IceCore (`dual`), and Mihomo (`single`) code.
+- `app/src/androidTest` and `app/src/androidTestDual`: Android instrumentation and IceCore JNI bridge tests.
+- `native/icecore/` and `native/rust-core/`: Rust engine and bridge unit tests (`cargo test` in each directory).
+- `mihomo-wrapper/`: Go unit tests (`go test ./...`).
 
 ~~~powershell
 .\gradlew.bat testDualDebugUnitTest testSingleDebugUnitTest
 .\gradlew.bat connectedDualDebugAndroidTest connectedSingleDebugAndroidTest
 ~~~
 
-Version 0.1.5.1 was validated on `emulator-5566` (Pixel Tablet, Android 15, API 35, x86_64) for dual/single offline startup, single network-loss waiting and automatic recovery, and the dual disconnect action.
+- `v0.2.0.1` was validated on an arm64 physical device for in-place upgrade over legacy `dual`, IceCore cold start, VLESS / AnyTLS / Mieru hot switching, zero-idle-wakeup TUN standby, and signed release APK installation.
+- `v0.1.5.1` was validated on `emulator-5566` (Pixel Tablet, Android 15, API 35, x86_64) for dual/single offline startup, network-loss waiting and automatic recovery.
 
 </details>
 
@@ -252,7 +272,7 @@ IceFlow can quietly check GitHub Releases after startup and notify you when an u
 
 - Subscription URLs must use HTTPS. Subscription content is limited to 4 MiB and the routing database to 64 MiB.
 - Android's Always-on VPN and Block connections without VPN settings are required for system-level blocking.
-- Full `mieru://` Protobuf links require the dual variant.
+- Full `mieru://` Protobuf links are natively decoded only in the IceCore (`dual` channel) edition.
 
 <div align="center">
 

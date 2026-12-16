@@ -21,6 +21,7 @@ app/libs/*.jar
 
 # Rust
 native/rust-core/target/
+native/icecore/target/
 /rust-core/target/
 
 # Go

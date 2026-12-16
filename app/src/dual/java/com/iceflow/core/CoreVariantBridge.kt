@@ -1,32 +1,66 @@
 package com.iceflow.core
 
+import android.net.VpnService
 import com.iceflow.BuildConfig
-import com.iceflow.data.XrayConfigBuilder
+import com.iceflow.data.IceCoreConfigBuilder
 import com.iceflow.data.XrayStats
+import com.iceflow.data.model.AppLanguage
 import com.iceflow.data.model.AppSettings
 import com.iceflow.data.model.ServerProfile
 import com.iceflow.data.model.ServerStore
-import com.iceflow.data.model.AppLanguage
 import com.iceflow.service.VpnErrorType
+import java.io.File
 
+/**
+ * Pure-Rust IceCore variant bridge (shipped on the `dual` upgrade channel so
+ * existing dual-variant installations update directly in-place).
+ */
 internal object CoreVariantBridge {
+    private const val TUN_IPV4_CIDR = "172.19.0.1/30"
+    private const val TUN_IPV6_CIDR = "fdfe:dcba:9876::1/126"
+
     val variantName: String get() = BuildConfig.CORE_VARIANT
     /** 用户可见的核心名称，与实际运行的核心保持一致。 */
-    val coreDisplayName: String get() = "xray-core"
-    val coreVersionLabel: String? get() = XrayBridge.version()
+    val coreDisplayName: String get() = "IceCore"
+    val coreVersionLabel: String? get() = IceCoreBridge.version()
     /** TUN 转发层标签，用于诊断日志。 */
-    val tunLabel: String get() = "Rust"
-    val isReady: Boolean get() = XrayBridge.isAvailable && RustBridge.isAvailable
-    val stopFailureName: String get() = "Xray"
+    val tunLabel: String get() = "IceCore"
+    val isReady: Boolean get() = IceCoreBridge.isAvailable
+    val stopFailureName: String get() = "IceCore"
+    val supportsMieruProtobuf: Boolean get() = IceCoreBridge.isAvailable
 
-    fun stop() = XrayBridge.stop()
+    fun registerVpnService(service: VpnService?) {
+        IceCoreBridge.setVpnService(service)
+    }
+
+    fun onNetworkChange() {
+        IceCoreBridge.onNetworkChange()
+    }
+
+    fun connectedProxyAuth(settings: AppSettings, tunnelAuth: Pair<String, String>): Pair<String, String> =
+        IceCoreConfigBuilder.connectedProxyAuth(settings, tunnelAuth)
+
+    fun stop() = IceCoreBridge.stop()
 
     fun stopForReconnect() = stop()
 
     fun prepareAssets(dir: String) {
-        XrayBridge.setAssetDir(dir)
-        XrayBridge.setMphCacheDir(dir)
+        // Clean up obsolete Xray MPH cache files from pre-1.0.0 dual installations.
+        runCatching {
+            File(dir).listFiles()?.forEach { file ->
+                if (file.isFile && (file.name.endsWith(".mph") || file.name.startsWith("mph-"))) {
+                    file.delete()
+                }
+            }
+        }
+        IceCoreBridge.prepareAssets(dir)
     }
+
+    fun validateRoutingAsset(path: String, name: String) {
+        IceCoreBridge.validateAsset(path, name)
+    }
+
+    fun normalizeMieruLink(link: String): String = IceCoreBridge.normalizeMieruLink(link)
 
     fun buildConfig(
         profile: ServerProfile,
@@ -35,52 +69,59 @@ internal object CoreVariantBridge {
         store: ServerStore? = null,
         tunnelPort: Int? = null,
         tunnelAuth: Pair<String, String>? = null,
-    ): String = XrayConfigBuilder.build(profile, settings, includeInbound, store, tunnelPort, tunnelAuth)
+    ): String = IceCoreConfigBuilder.build(profile, settings, includeInbound, store, tunnelPort, tunnelAuth)
+        .also { if (includeInbound) IceCoreBridge.validateConfig(it) }
 
-    /** Reuse checks only Xray, just as the service did before delegation. */
-    fun isCoreRunning(): Boolean = XrayBridge.isRunning()
+    fun isCoreRunning(): Boolean = IceCoreBridge.isCoreRunning()
 
-    /** First startup phase, before the service establishes TUN. Exceptions propagate unchanged. */
-    fun start(config: String) = XrayBridge.start(config)
+    /** Phase 1: start IceCore engine before VpnService establishes TUN. */
+    fun start(config: String) = IceCoreBridge.start(config)
 
     /**
-     * Second phase, after the service establishes TUN. Borrow [fd]; never adopt/detach/close it.
-     * Rust uses close_fd_on_drop(false). The service owns the original ParcelFileDescriptor,
-     * closes its predecessor after replacement, and closes the current fd on terminal cleanup.
-     * A failed start may retain that original for retry, as before; fail/onDestroy is the fallback.
-     * No local cleanup here: the service's existing failure path stops Rust then Xray, without
-     * replacing the primary start failure with a cleanup exception.
+     * Phase 2: attach Android VpnService TUN fd to the running IceCore engine.
+     * Borrows [fd] (native calls libc::dup and owns only its duplicate); the service
+     * remains the sole owner of the original ParcelFileDescriptor.
      */
     fun attachTun(fd: Int, mtu: Int, proxyUrl: String, settings: AppSettings) {
-        val dnsMode = when {
-            !settings.dnsProxyEnabled -> RustBridge.DNS_DIRECT
-            settings.fakeDns -> RustBridge.DNS_VIRTUAL
-            else -> RustBridge.DNS_OVER_TCP
-        }
-        val code = RustBridge.startTun(
+        IceCoreBridge.attachTun(
             fd = fd,
             mtu = mtu,
-            proxyUrl = proxyUrl,
-            dnsMode = dnsMode,
-            dnsAddr = settings.remoteDns,
+            ipv4 = TUN_IPV4_CIDR,
+            ipv6 = if (settings.ipv6Enabled) TUN_IPV6_CIDR else "",
+            dnsHijack = settings.dnsProxyEnabled,
+            overrideDestination = true,
         )
-        check(code == 0) { RustBridge.describe(code) }
     }
 
-    /** Stops forwarding only. Xray stop and fd close remain separately guarded by the service. */
-    fun stopTun() = RustBridge.stopTun()
+    /** Stops TUN forwarding while leaving the IceCore engine running for fast reconnect. */
+    fun stopTun() = IceCoreBridge.stopTun()
 
-    /** Preserve Rust-first short circuit and propagation of native/reflection failures. */
-    fun isHealthy(): Boolean = RustBridge.isRunning() && XrayBridge.isRunning()
+    fun isHealthy(): Boolean = IceCoreBridge.isHealthy()
 
-    /** Session cumulative [uplink bytes, downlink bytes], never rates/deltas or reset-on-read. */
-    fun stats(): LongArray = RustBridge.stats()
+    /** Session cumulative [uplink bytes, downlink bytes], never reset-on-read. */
+    fun stats(): LongArray = IceCoreBridge.stats()
 
-    /** Cumulative counters by inbound/outbound tag; caller retains its existing runCatching. */
-    fun queryStats(): XrayStats = XrayStats.parse(XrayBridge.queryStats())
+    /** Per-outbound cumulative counters formatted identically to XrayStats. */
+    fun queryStats(): XrayStats = XrayStats.parse(
+        IceCoreBridge.queryStats()
+            .replace("outbound>>>DIRECT>>>", "outbound>>>direct>>>")
+            .replace("outbound>>>REJECT>>>", "outbound>>>block>>>"),
+    )
 
-    fun measureDelay(profile: ServerProfile, settings: AppSettings, store: ServerStore?, url: String, timeoutMs: Long): Int =
-        XrayBridge.measureDelay(buildConfig(profile, settings, includeInbound = false, store = store), url, timeoutMs).coerceAtLeast(1).toInt()
+    /**
+     * Stateless delay probe: works even while VPN is connected because IceCore's
+     * OutboundRegistry is non-singleton and inherits the registered VpnService protector.
+     */
+    fun measureDelay(
+        profile: ServerProfile,
+        settings: AppSettings,
+        store: ServerStore?,
+        url: String,
+        timeoutMs: Long,
+    ): Int {
+        val config = buildConfig(profile, settings, includeInbound = false, store = store)
+        return IceCoreBridge.measureDelay(config, IceCoreConfigBuilder.PROXY_TAG, url, timeoutMs)
+    }
 
     fun failureMessage(type: VpnErrorType, language: AppLanguage): String? = null
 

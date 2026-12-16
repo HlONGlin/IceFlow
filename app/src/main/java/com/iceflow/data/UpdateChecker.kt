@@ -67,7 +67,7 @@ object UpdateChecker {
                 }
             }
             val downloadUrl = selectDownloadUrl(apkNames, Build.SUPPORTED_ABIS.toList())
-                ?: return@withContext UpdateResult(error = "新版本暂未提供适用于当前${if (BuildConfig.CORE_VARIANT == "single") "单核版" else "双核版"}和设备架构的安装包")
+                ?: return@withContext UpdateResult(error = "新版本暂未提供适用于当前${if (BuildConfig.CORE_VARIANT == "single") "单核版" else "IceCore 版"}和设备架构的安装包")
             UpdateResult(
                 UpdateInfo(
                     version = version,

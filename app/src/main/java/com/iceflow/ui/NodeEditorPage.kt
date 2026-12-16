@@ -66,7 +66,7 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
     var error by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
     val strategies = if (coreVariant == "single") listOf(LoadBalanceStrategy.ROUND_ROBIN, LoadBalanceStrategy.CONSISTENT_HASHING, LoadBalanceStrategy.STICKY_SESSIONS)
-        else listOf(LoadBalanceStrategy.RANDOM, LoadBalanceStrategy.ROUND_ROBIN, LoadBalanceStrategy.LEAST_PING, LoadBalanceStrategy.LEAST_LOAD)
+        else listOf(LoadBalanceStrategy.ROUND_ROBIN, LoadBalanceStrategy.RANDOM, LoadBalanceStrategy.CONSISTENT_HASHING, LoadBalanceStrategy.LEAST_PING, LoadBalanceStrategy.LEAST_LOAD)
     val dirty = configName != initial.name || serverIds != original.serverIds || strategy != original.strategy || testUrl != original.testUrl || intervalText != original.intervalSeconds.toString()
     fun back() { if (picker) picker = false else if (dirty) discard = true else onDismiss() }
     BackHandler(onBack = ::back)
@@ -244,7 +244,7 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
                         EditorInput("Reality 公钥", profile.publicKey, { value -> edit { it.copy(publicKey = value) } })
                         EditorInput("Short ID", profile.shortId, { value -> edit { it.copy(shortId = value) } })
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("X25519MLKEM768 (post-quantum handshake; single-core only)", style = MaterialTheme.typography.bodySmall)
+                            Text("X25519MLKEM768 (Post-Quantum Handshake)", style = MaterialTheme.typography.bodySmall)
                             Switch(profile.supportX25519Mlkem768, { value -> edit { it.copy(supportX25519Mlkem768 = value) } })
                         }
                         EditorInput("Spider X", profile.spiderX, { value -> edit { it.copy(spiderX = value) } })
