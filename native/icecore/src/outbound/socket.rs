@@ -42,8 +42,12 @@ pub(super) fn bind_udp(
     interface: Option<NonZeroU32>,
 ) -> io::Result<UdpSocket> {
     let socket = create(address, Type::DGRAM, Protocol::UDP, interface)?;
-    let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
+    if socket.set_recv_buffer_size(8 * 1024 * 1024).is_err() {
+        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    if socket.set_send_buffer_size(8 * 1024 * 1024).is_err() {
+        let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
+    }
     socket.bind(&address.into())?;
     Ok(socket.into())
 }

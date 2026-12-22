@@ -24,7 +24,9 @@ import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.FormatSize
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
 import com.iceflow.data.model.AppLanguage
 import com.iceflow.i18n.T
@@ -191,7 +193,7 @@ private fun SettingsDetailPage(
         }
         MaterialTheme(colorScheme = appColors, typography = MaterialTheme.typography, shapes = MaterialTheme.shapes) {
             Surface(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp).padding(horizontal = 24.dp)
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 24.dp)
                     .heightIn(max = 680.dp),
                 shape = RoundedCornerShape(IceRadius.panel),
                 color = appColors.surface,
@@ -339,6 +341,8 @@ fun SettingsScreen(
     coreDisplayName: String = if (coreVariant == "single") "mihomo" else "IceCore",
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onOpenLogs: () -> Unit = {},
+    onOpenInspector: () -> Unit = {},
+    onOpenAppLock: () -> Unit = {},
     onOpenBackup: () -> Unit = {},
     onOpenAppSelector: () -> Unit = {},
     onCheckUpdate: () -> Unit = {},
@@ -442,6 +446,21 @@ fun SettingsScreen(
             }, help = T("settings.testUrlHelp"))
             "username" -> AuthSettingsPage(T("settings.username"), settings.socksUsername, false, { detail = null }) { value -> onUpdate { it.copy(socksUsername = value) }; detail = null }
             "password" -> AuthSettingsPage(T("settings.password"), settings.socksPassword, true, { detail = null }) { value -> onUpdate { it.copy(socksPassword = value) }; detail = null }
+            "probeConcurrency" -> ChoiceSettingsPage(
+                title = "批量测速并发数",
+                options = listOf("4 并发（省电）", "6 并发（推荐）", "8 并发（高速）"),
+                selected = when (settings.speedTestConcurrency) {
+                    4 -> "4 并发（省电）"
+                    8 -> "8 并发（高速）"
+                    else -> "6 并发（推荐）"
+                },
+                onBack = { detail = null },
+                onSelect = { label ->
+                    val n = label.takeWhile(Char::isDigit).toIntOrNull()?.coerceIn(4, 8) ?: 6
+                    onUpdate { it.copy(speedTestConcurrency = n) }
+                    detail = null
+                },
+            )
             else -> detail = null
         }
     }
@@ -510,7 +529,7 @@ fun SettingsScreen(
                 onUpdate { it.copy(allowLan = v) }
             }
             if (settings.allowLan) Text(T("settings.allowLanWarning"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 28.dp, vertical = 6.dp))
-            if (!canEnableLan && !settings.allowLan) Text(T("settings.allowLanRequiresAuth"), color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 28.dp, vertical = 6.dp))
+            if (!canEnableLan && !settings.allowLan) Text(T("settings.allowLanRequiresAuth"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 28.dp, vertical = 6.dp))
         }
 
         // ── DNS 与网络 ────────────────────────────────────────────────────────────
@@ -550,6 +569,12 @@ fun SettingsScreen(
                 Spacer(Modifier.width(2.dp))
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.size(16.dp))
             })
+            RowDivider()
+            SettingAction(
+                icon = Icons.Outlined.Lock,
+                title = "应用锁",
+                value = if (settings.appLock.enabled) "已开启 · ${settings.appLock.rules.count { it.enabled }} 条" else "未开启",
+            ) { onOpenAppLock() }
         }
 
         // ── 核心与日志 ────────────────────────────────────────────────────────────
@@ -557,13 +582,21 @@ fun SettingsScreen(
         SettingsCard {
             SettingAction(Icons.Outlined.Speed, T("settings.testUrl"), settings.testUrl) { detail = "testUrl" }
             RowDivider()
+            SettingAction(Icons.Outlined.Tune, "批量测速并发数", "${settings.speedTestConcurrency} 并发") { detail = "probeConcurrency" }
+            RowDivider()
             ToggleRow(Icons.Outlined.BarChart, T("settings.showTraffic"), T("settings.showTrafficHint"), settings.showTrafficStats) { v -> onUpdate { it.copy(showTrafficStats = v) } }
             RowDivider()
             ToggleRow(Icons.Outlined.Speed, T("settings.showLatency"), T("settings.showLatencyHint"), settings.showNodeLatency) { v -> onUpdate { it.copy(showNodeLatency = v) } }
             RowDivider()
             ToggleRow(Icons.Outlined.Public, T("settings.showPublicIp"), T("settings.showPublicIpHint"), settings.showPublicIp) { v -> onUpdate { it.copy(showPublicIp = v) } }
             RowDivider()
+            ToggleRow(Icons.Outlined.Public, "经代理检查与下载更新", "VPN 连接时优先通过本地代理拉取 GitHub 发布与安装包", settings.checkUpdateViaProxy) { v -> onUpdate { it.copy(checkUpdateViaProxy = v) } }
+            RowDivider()
             SettingAction(Icons.Outlined.History, T("settings.logRetention"), if (settings.logRetentionDays == 0) T("settings.forever") else String.format(T("settings.days"), settings.logRetentionDays)) { detail = "logRetention" }
+            RowDivider()
+            SettingRow(icon = Icons.Outlined.Hub, title = "连接与监视器", subtitle = "实时活跃连接、策略组流量与环形运行日志", onClick = onOpenInspector, trailing = {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.size(16.dp))
+            })
             RowDivider()
             SettingRow(icon = Icons.AutoMirrored.Outlined.Article, title = T("settings.viewLogs"), onClick = onOpenLogs, trailing = {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.size(16.dp))
@@ -578,23 +611,27 @@ fun SettingsScreen(
 
         SectionHeader(T("settings.aboutSection"))
         SettingsCard {
-            Row(
-                modifier = Modifier.fillMaxWidth().clickable(onClick = onCheckUpdate).defaultMinSize(minHeight = 44.dp).padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("IceFlow", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-                    Text(T("settings.checkUpdate"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Text(appVersion, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            SettingRow(
+                icon = Icons.Outlined.Info,
+                title = "IceFlow",
+                subtitle = T("settings.checkUpdate"),
+                onClick = onCheckUpdate,
+                trailing = {
+                    Text(appVersion, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                },
+            )
             RowDivider()
-            if (coreVariant == "single") {
-                // single 仅使用 mihomo 单核，不展示其他核心信息
-                InfoRow("mihomo", mihomoVersion ?: T("settings.notIntegrated"))
-            } else {
-                InfoRow(coreDisplayName, coreVersion ?: T("settings.notIntegrated"))
-            }
+            SettingRow(
+                icon = Icons.Outlined.SettingsEthernet,
+                title = if (coreVariant == "single") "mihomo" else coreDisplayName,
+                trailing = {
+                    Text(
+                        if (coreVariant == "single") (mihomoVersion ?: T("settings.notIntegrated")) else (coreVersion ?: T("settings.notIntegrated")),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+            )
         }
     }
 

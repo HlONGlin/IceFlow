@@ -27,8 +27,8 @@ object SubscriptionScheduler {
     }
 
     fun schedule(context: Context, subscription: Subscription) {
-        // 间隔为 0 表示不自动更新：清掉已注册的闹钟即可。
-        if (subscription.updateIntervalHours <= 0) { cancel(context, subscription.id); return }
+        // 停用或间隔为 0 表示不自动更新：清掉已注册的闹钟/定时任务即可。
+        if (!subscription.enabled || subscription.updateIntervalHours <= 0) { cancel(context, subscription.id); return }
         cancelLegacyAlarm(context, subscription.id)
         val request = PeriodicWorkRequestBuilder<SubscriptionUpdateWorker>(subscription.updateIntervalHours.coerceIn(1, 720).toLong(), TimeUnit.HOURS)
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())

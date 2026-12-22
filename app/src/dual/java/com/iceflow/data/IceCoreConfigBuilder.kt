@@ -1,5 +1,7 @@
 package com.iceflow.data
 
+import com.iceflow.data.model.AppLockAction
+import com.iceflow.data.model.AppLockConfig
 import com.iceflow.data.model.AppSettings
 import com.iceflow.data.model.LoadBalanceStrategy
 import com.iceflow.data.model.Protocol
@@ -57,12 +59,13 @@ internal object IceCoreConfigBuilder {
         tunnelPort: Int? = null,
         tunnelAuth: Pair<String, String>? = null,
     ): String {
-        settings.validate()
+        val effective = settings.effectiveSettings()
+        effective.validate()
         require(
             tunnelPort == null || (
                 tunnelPort in 1..65535 &&
-                    (!settings.socksEnabled || tunnelPort != settings.socksPort) &&
-                    (!settings.httpEnabled || tunnelPort != settings.httpPort)
+                    (!effective.socksEnabled || tunnelPort != effective.socksPort) &&
+                    (!effective.httpEnabled || tunnelPort != effective.httpPort)
                 )
         ) { "内部代理端口冲突" }
 
@@ -113,7 +116,7 @@ internal object IceCoreConfigBuilder {
                 outbounds += buildOutbound(node, memberTags[index], dialerProxy = null)
             }
             val probeUrl = (composition?.testUrl ?: localGroup?.balanceTestUrl)
-                ?.takeIf { it.isNotBlank() } ?: settings.testUrl
+                ?.takeIf { it.isNotBlank() } ?: effective.testUrl
             val probeInterval = (composition?.intervalSeconds ?: localGroup?.balanceIntervalSeconds ?: 300).toLong()
             outbounds += buildGroupOutbound(PROXY_TAG, memberTags, balanceStrategy, probeUrl, probeInterval)
         } else {
@@ -124,7 +127,17 @@ internal object IceCoreConfigBuilder {
             }
         }
 
-        val ruleTargets = RoutingOutboundTargets.referenced(settings, store)
+        val appLockActive = effective.appLock.enabled && effective.appLock.rules.any { it.enabled }
+        val appLockTargetIds = if (appLockActive) {
+            effective.appLock.rules.asSequence()
+                .filter { it.enabled && it.action == AppLockAction.PROXY_ONLY }
+                .mapNotNull { it.targetOutboundId }
+                .toList()
+        } else emptyList()
+        val ruleTargets = (
+            RoutingOutboundTargets.referenced(effective, store) +
+                appLockTargetIds.mapNotNull { RoutingOutboundTargets.resolve(it, store) }
+            ).distinctBy { it.id }
         val targetTags = mutableMapOf<String, String>()
         ruleTargets.forEach { target ->
             val memberFinals = target.members.mapIndexed { memberIndex, hops ->
@@ -137,7 +150,7 @@ internal object IceCoreConfigBuilder {
             }
             if (target.group && memberFinals.size > 1) {
                 targetTags[target.id] = target.tag
-                val probeUrl = target.testUrl.takeIf { it.isNotBlank() } ?: settings.testUrl
+                val probeUrl = target.testUrl.takeIf { it.isNotBlank() } ?: effective.testUrl
                 outbounds += buildGroupOutbound(
                     name = target.tag,
                     proxies = memberFinals,
@@ -150,33 +163,40 @@ internal object IceCoreConfigBuilder {
             }
         }
 
-        val defaultProxy = if (settings.routingMode == RoutingMode.DIRECT) DIRECT_TAG else PROXY_TAG
-        val mode = when (settings.routingMode) {
+        val defaultProxy = if (effective.routingMode == RoutingMode.DIRECT) DIRECT_TAG else PROXY_TAG
+        val mode = when (effective.routingMode) {
             RoutingMode.RULE -> "RULE"
             RoutingMode.GLOBAL -> "GLOBAL"
             RoutingMode.DIRECT -> "DIRECT"
         }
 
         val inboundAuth = if (includeInbound) {
-            val (u, p) = connectedProxyAuth(settings, tunnelAuth ?: ("" to ""))
+            val (u, p) = connectedProxyAuth(effective, tunnelAuth ?: ("" to ""))
             if (u.isNotBlank() && p.isNotBlank()) u to p else null
         } else null
 
-        val rules = if (settings.routingMode == RoutingMode.RULE) {
-            buildRules(settings, targetTags)
+        val ruleSets = mutableMapOf<String, JsonArray>()
+        val rules = if (effective.routingMode == RoutingMode.RULE) {
+            buildRules(effective, targetTags, ruleSets)
         } else {
             emptyList()
         }
 
         return buildJsonObject {
+            put("find_process", appLockActive)
+            if (appLockActive) {
+                put("app_lock", buildAppLock(effective.appLock, targetTags))
+            } else {
+                put("app_lock", JsonNull)
+            }
             put("mode", mode)
             putJsonObject("inbound") {
-                put("listen", if (includeInbound && settings.allowLan) "0.0.0.0" else "127.0.0.1")
+                put("listen", if (includeInbound && effective.allowLan) "0.0.0.0" else "127.0.0.1")
                 if (includeInbound && tunnelPort != null) put("mixed_port", tunnelPort)
                 else put("mixed_port", JsonNull)
-                if (includeInbound && settings.socksEnabled) put("socks_port", settings.socksPort)
+                if (includeInbound && effective.socksEnabled) put("socks_port", effective.socksPort)
                 else put("socks_port", JsonNull)
-                if (includeInbound && settings.httpEnabled) put("http_port", settings.httpPort)
+                if (includeInbound && effective.httpEnabled) put("http_port", effective.httpPort)
                 else put("http_port", JsonNull)
                 if (inboundAuth != null) {
                     putJsonObject("auth") {
@@ -192,10 +212,61 @@ internal object IceCoreConfigBuilder {
             put("default_proxy", defaultProxy)
             put("outbounds", JsonArray(outbounds))
             put("rules", JsonArray(rules))
-            put("dns", buildDns(settings))
+            if (ruleSets.isNotEmpty()) {
+                put("rule_sets", JsonObject(ruleSets))
+            }
+            put("dns", buildDns(effective))
             // TUN is attached in Phase 2 after VpnService.Builder.establish().
             put("tun", JsonNull)
         }.toString()
+    }
+
+    /**
+     * 编译 Android 应用锁策略到 `icecore::AppLockConfig` JSON。
+     *
+     * 重要安全不变量（Fail-Closed）：若某条 `PROXY_ONLY` 规则绑定的 `targetOutboundId`
+     * 已失效（节点或分组被删除），绝不静默退回直连或默认代理，而是编译为 `block` 阻断，
+     * 同时原规则保留在配置中供界面展示失效提醒。
+     */
+    internal fun buildAppLock(config: AppLockConfig, targetTags: Map<String, String>): JsonObject = buildJsonObject {
+        put("enabled", config.enabled)
+        put("closeConnections", config.closeConnections)
+        put("strictUnknownProcess", config.strictUnknown)
+        putJsonArray("rules") {
+            config.rules.forEach { rule ->
+                addJsonObject {
+                    put("id", rule.id)
+                    put("enabled", rule.enabled)
+                    put("includeChildren", false)
+                    putJsonObject("matcher") {
+                        put("type", "android_package")
+                        put("value", rule.packageName.trim().lowercase())
+                    }
+                    putJsonObject("action") {
+                        when (rule.action) {
+                            AppLockAction.PROXY_ONLY -> {
+                                val targetId = rule.targetOutboundId
+                                if (targetId == null) {
+                                    put("type", "proxy_only")
+                                    put("outbound", PROXY_TAG)
+                                } else {
+                                    val resolvedTag = targetTags[targetId]
+                                    if (resolvedTag != null) {
+                                        put("type", "proxy_only")
+                                        put("outbound", resolvedTag)
+                                    } else {
+                                        // Fail-Closed: 失效绑定严格阻断，防止流量泄漏
+                                        put("type", "block")
+                                    }
+                                }
+                            }
+                            AppLockAction.DIRECT_ONLY -> put("type", "direct_only")
+                            AppLockAction.BLOCK -> put("type", "block")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun buildGroupOutbound(
@@ -240,13 +311,23 @@ internal object IceCoreConfigBuilder {
         val domestic = normalizeDnsEndpoint(settings.domesticDns)
         val extra = settings.dnsServers.map(::normalizeDnsEndpoint)
         val nameservers = (listOf(remote) + extra).filter { it.isNotBlank() }.distinct()
-            .ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+            .ifEmpty { listOf("1.1.1.1") }
 
         return buildJsonObject {
             putJsonArray("nameservers") { nameservers.forEach { add(it) } }
             if (settings.routingMode == RoutingMode.RULE && domestic.isNotBlank()) {
+                val directDomains = settings.effectiveRoutingRules
+                    .filter { it.enabled && it.action == RouteAction.DIRECT && it.outboundTargetId == null }
+                    .flatMap { it.domains }
+                    .mapNotNull(::toDnsPolicyKey)
+                    .distinct()
                 putJsonObject("nameserver_policy") {
                     putJsonArray("geosite:cn") { add(domestic) }
+                    directDomains.forEach { key ->
+                        if (key != "geosite:cn") {
+                            putJsonArray(key) { add(domestic) }
+                        }
+                    }
                 }
             }
             put("fake_ip", settings.fakeDns)
@@ -256,15 +337,31 @@ internal object IceCoreConfigBuilder {
         }
     }
 
-    private fun normalizeDnsEndpoint(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.startsWith("h3://", ignoreCase = true)) {
-            return "https://" + trimmed.substring(5)
+    private fun toDnsPolicyKey(raw: String): String? {
+        val v = raw.trim()
+        return when {
+            v.startsWith("geosite:", ignoreCase = true) -> v.lowercase()
+            v.startsWith("full:", ignoreCase = true) -> v.substring(5).trim().lowercase().takeIf { it.isNotEmpty() }
+            v.startsWith("domain:", ignoreCase = true) -> v.substring(7).trim().lowercase().takeIf { it.isNotEmpty() }?.let { "+.$it" }
+            else -> null
         }
-        return trimmed
     }
 
-    private fun buildRules(settings: AppSettings, targetTags: Map<String, String>): List<JsonObject> {
+    private fun normalizeDnsEndpoint(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.startsWith("h3://", ignoreCase = true)) {
+            "https://" + trimmed.substring(5)
+        } else {
+            trimmed
+        }
+    }
+
+    private fun buildRules(
+        settings: AppSettings,
+        targetTags: Map<String, String>,
+        ruleSets: MutableMap<String, JsonArray>,
+    ): List<JsonObject> {
         val out = mutableListOf<JsonObject>()
         val enabled = settings.effectiveRoutingRules.filter { it.enabled }
 
@@ -274,19 +371,25 @@ internal object IceCoreConfigBuilder {
             }
         }
 
-        for (rule in enabled) {
+        enabled.forEachIndexed { ruleIndex, rule ->
             val target = rule.outboundTargetId?.let { targetTags[it] } ?: when (rule.action) {
                 RouteAction.PROXY -> PROXY_TAG
                 RouteAction.DIRECT -> DIRECT_TAG
                 RouteAction.BLOCK -> REJECT_TAG
             }
-            emitRoutingRule(rule, target, out)
+            emitRoutingRule(ruleIndex, rule, target, out, ruleSets)
         }
         out += ruleObj("MATCH", "", PROXY_TAG)
         return out
     }
 
-    private fun emitRoutingRule(rule: RoutingRule, target: String, out: MutableList<JsonObject>) {
+    private fun emitRoutingRule(
+        ruleIndex: Int,
+        rule: RoutingRule,
+        target: String,
+        out: MutableList<JsonObject>,
+        ruleSets: MutableMap<String, JsonArray>,
+    ) {
         val domainPreds = rule.domains.mapNotNull(::parseDomainPredicate)
         val ipPreds = rule.ips.flatMap(::parseIpPredicates)
         val srcPreds = rule.source.mapNotNull { normalizeCidr(it)?.let { c -> "SRC-IP-CIDR" to c } }
@@ -300,27 +403,30 @@ internal object IceCoreConfigBuilder {
 
         val groups = listOf(domainPreds, ipPreds, srcPreds, portPreds, srcPortPreds, netPreds)
             .filter { it.isNotEmpty() }
-        if (groups.isEmpty()) return
+        if (groups.isEmpty()) {
+            require(rule.protocols.isEmpty()) {
+                "规则「${rule.name}」仅包含嗅探协议条件（${rule.protocols.joinToString(",")}），IceCore 暂不支持纯协议嗅探规则"
+            }
+            return
+        }
 
         if (groups.size == 1) {
             groups.first().forEach { (kind, value) -> out += ruleObj(kind, value, target) }
             return
         }
 
-        // Multi-dimension Xray rule (e.g. domains AND dst port): build AND combinations safely.
-        val nonEmpty = groups
-        var combinations: List<List<Pair<String, String>>> = listOf(emptyList())
-        for (group in nonEmpty) {
-            if (combinations.size * group.size > 256) {
-                // Keep rule count bounded for very large multi-condition rules.
-                combinations = combinations.take(64)
+        // Exact O(N+M) multi-dimension AND using IceCore RULE-SETs: zero Cartesian explosion, zero condition loss.
+        val andTerms = groups.mapIndexed { dimIndex, group ->
+            if (group.size == 1) {
+                val (kind, value) = group.first()
+                "$kind=$value"
+            } else {
+                val setName = "__iceflow_r${ruleIndex}_d${dimIndex}"
+                ruleSets[setName] = JsonArray(group.map { (kind, value) -> ruleObj(kind, value, target) })
+                "RULE-SET=$setName"
             }
-            combinations = combinations.flatMap { prefix -> group.map { item -> prefix + item } }
         }
-        combinations.forEach { combo ->
-            val expr = combo.joinToString("\n") { (kind, value) -> "$kind=$value" }
-            out += ruleObj("AND", expr, target)
-        }
+        out += ruleObj("AND", andTerms.joinToString("\n"), target)
     }
 
     private fun parseDomainPredicate(raw: String): Pair<String, String>? {

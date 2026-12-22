@@ -175,4 +175,18 @@ mod tests {
         assert!(controller.window() <= u64::from(u32::MAX));
         assert!(controller.metrics().pacing_rate.unwrap() <= MAX_BRUTAL_BYTES_PER_SEC * 8);
     }
+
+    #[test]
+    fn zero_delivered_and_slot_wrap_stay_bounded() {
+        let start = Instant::now();
+        let mut controller = Arc::new(Factory::new(100, None)).build(start, 1200);
+        for second in 0..20u64 {
+            let now = start + Duration::from_secs(second);
+            controller.on_sent(now, 100_000, second + 1);
+            controller.on_congestion_event(now, now, false, 100_000);
+            let pacing = controller.metrics().pacing_rate.unwrap();
+            assert!(pacing >= 100 * 1_000_000);
+            assert!(pacing <= 100 * 1_250_000);
+        }
+    }
 }

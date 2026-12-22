@@ -9,7 +9,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.AccountTree
+import com.iceflow.ui.component.IceEmptyState
+import com.iceflow.ui.component.IceTopBar
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
@@ -49,14 +51,19 @@ import kotlinx.coroutines.withContext
     LaunchedEffect(Unit) { while (true) { delay(5000); refresh++ } }
     BackHandler { if (busy == null) back() }
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (busy == null) back() }) { Icon(Icons.Default.Close, T("common.close")) }
-            Text(T("route.ruleSetsTitle"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        IceTopBar(T("route.ruleSetsTitle"), onBack = back, backEnabled = busy == null) {
             IconButton(onClick = { add = true }, enabled = busy == null) { Icon(Icons.Default.Add, T("route.ruleSetAdd"), tint = MaterialTheme.colorScheme.primary) }
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp)) }
         if (settings.remoteRuleSets.isEmpty()) {
-            Text(T("route.ruleSetEmpty"), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp))
+            Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
+                IceEmptyState(
+                    icon = Icons.Default.AccountTree,
+                    title = T("route.ruleSetEmpty"),
+                    actionLabel = T("route.ruleSetAdd"),
+                    onAction = { add = true },
+                )
+            }
         } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(settings.remoteRuleSets, key = { _, set -> set.id }) { _, set ->
                 val status = remember(refresh, set.id) { repository.status(set.id) }

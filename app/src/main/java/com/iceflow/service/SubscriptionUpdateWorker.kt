@@ -14,9 +14,15 @@ class SubscriptionUpdateWorker(context: Context, parameters: WorkerParameters) :
         val id = inputData.getString(SubscriptionUpdateReceiver.EXTRA_ID) ?: return Result.failure()
         val repository = (applicationContext as IceFlowApp).container.servers
         val subscription = repository.store.value.subscriptions.firstOrNull { it.id == id } ?: return Result.success()
-        if (subscription.updateIntervalHours <= 0) return Result.success()
+        if (!subscription.enabled || subscription.updateIntervalHours <= 0) return Result.success()
         return try {
-            val download = SubscriptionFetcher.fetch(subscription.url)
+            val proxy = AppHttpClient.activeProxyOrNull()
+            val download = SubscriptionFetcher.fetch(
+                subscription = subscription,
+                socksPort = proxy?.port,
+                socksUser = proxy?.username.orEmpty(),
+                socksPass = proxy?.password.orEmpty(),
+            )
             val servers = ShareLinkParser.parseMany(download.body)
             check(servers.isNotEmpty()) { "订阅中没有可识别的节点" }
             repository.upsertSubscription(subscription.url, subscription.name, servers, subscription.id, download.userInfo, download.downloadedBytes)

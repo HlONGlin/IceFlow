@@ -136,7 +136,7 @@ fn target() -> TargetAddr {
     TargetAddr::Domain("dest.test".into(), 8080)
 }
 
-fn cipher() -> XChaCha20Poly1305 {
+fn cipher() -> MieruCipher {
     cipher_at(
         &Sha256::digest(b"secret\0alice").into(),
         unix_time().unwrap(),
@@ -337,7 +337,7 @@ async fn saturated_download_is_isolated_from_other_sessions_on_the_tunnel() {
             let mut remaining = Vec::new();
             slow.read_to_end(&mut remaining).await.unwrap();
             assert!(!remaining.is_empty());
-            assert!(remaining.len() <= multiplex::STREAM_BUFFER);
+            assert!(remaining.len() <= multiplex::RECEIVE_QUEUE * CHUNK);
             assert!(remaining.iter().all(|&byte| byte == 0x73));
         };
         tokio::join!(server, client);
@@ -1199,7 +1199,7 @@ async fn slow_tcp_consumer_closes_and_reopens_credit_without_losing_data() {
             loop {
                 let (ack, _) = multiplex::read_frame(&mut peer, &mut codec).await.unwrap();
                 assert_eq!((ack.kind, ack.ack), (ACK, next));
-                if ack.window >= 256 {
+                if ack.window >= 512 {
                     break;
                 }
             }
@@ -1282,4 +1282,47 @@ async fn tcp_evicts_an_expired_idle_tunnel_before_reusing_it() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn fast_xchacha_matches_reference_xchacha20poly1305_across_nonce_carry() {
+    use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305};
+
+    let key = [0x37u8; 32];
+    let fast = MieruCipher { key };
+    let reference = XChaCha20Poly1305::new((&key).into());
+    let mut nonce = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+        0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    ];
+    let plain = b"Mieru AVX2 HChaCha20 + ring ChaCha20-Poly1305 compatibility test payload";
+    let mut codec_send = WireCodec::new(fast.clone(), "alice".into());
+    let mut codec_recv = WireCodec::new(fast.clone(), "alice".into());
+
+    for _ in 0..4 {
+        let mut fast_wire = Vec::new();
+        seal(&fast, &nonce, plain, &mut fast_wire).unwrap();
+
+        let mut ref_wire = plain.to_vec();
+        let tag = reference
+            .encrypt_in_place_detached((&nonce).into(), b"", &mut ref_wire)
+            .unwrap();
+        ref_wire.extend_from_slice(&tag);
+        assert_eq!(fast_wire, ref_wire);
+
+        open(&fast, &nonce, &mut fast_wire).unwrap();
+        assert_eq!(&fast_wire[..plain.len()], plain);
+
+        // Exercise cached subkey invalidation when nonce[16..24] carries into nonce[..16].
+        let k1 = WireCodec::cached_key(&codec_send.cipher, &mut codec_send.send_key, &nonce);
+        let mut cached_wire = Vec::new();
+        seal_with_key(k1, &nonce, plain, &mut cached_wire).unwrap();
+        assert_eq!(cached_wire, ref_wire);
+
+        let k2 = WireCodec::cached_key(&codec_recv.cipher, &mut codec_recv.recv_key, &nonce);
+        open_with_key(k2, &nonce, &mut cached_wire).unwrap();
+        assert_eq!(&cached_wire[..plain.len()], plain);
+
+        advance_nonce(&mut nonce).unwrap();
+    }
 }

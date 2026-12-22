@@ -11,6 +11,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.Json
 import java.io.File
+import com.iceflow.data.NodeProbeMetric
+import com.iceflow.data.storage.*
+import java.time.LocalDate
+import java.util.concurrent.TimeUnit
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -19,16 +23,20 @@ import java.util.concurrent.Executors
 import java.util.logging.Level
 import java.util.logging.Logger
 
-/** 节点与订阅的持久化（JSON 文件，原子写入）。 */
-class ServerRepository(private val file: File) {
+/** Use the context constructor in production. File-only mode supports legacy tools and JVM tests. */
+class ServerRepository(private val file: File, private val sqlite: IceFlowSqliteStore? = null) {
+    constructor(context: android.content.Context) : this(File(context.filesDir, "servers.json"), IceFlowSqliteStore.shared(context))
 
+    private val traffic = TrafficDeltaBuffer { sqlite!!.recordTraffic(it) }
+    private var trafficDate = LocalDate.now()
+    private var flushTask: java.util.concurrent.ScheduledFuture<*>? = null
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
     private val persistenceLock = Any()
     private var stateVersion = 0L
     private var persistedVersion = 0L
     private var persistenceScheduled = false
-    private val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "ServerRepo-IO").also { it.isDaemon = true } }
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "ServerRepo-IO").also { it.isDaemon = true } }
     private val backup = File(file.path + ".bak")
     var recoveryMessage: String? = null
         private set
@@ -60,10 +68,52 @@ class ServerRepository(private val file: File) {
             selectedGroupId = target?.id)
     }
 
-    fun updateServer(server: ServerProfile) = mutate { s -> s.copy(servers = s.servers.map { if (it.id == server.id) server.copy(manuallyAdded = it.manuallyAdded) else it }) }
+    fun updateServer(server: ServerProfile) = mutate { s -> s.copy(servers = s.servers.map { if (it.id == server.id) server.withHistory(it).copy(manuallyAdded = it.manuallyAdded) else it }) }
 
-    fun addTraffic(id: String, upload: Long, download: Long) = mutateAndPersist { s ->
-        s.copy(servers = s.servers.map { if (it.id == id) it.copy(uploadBytes = it.uploadBytes + upload, downloadBytes = it.downloadBytes + download) else it })
+    fun addTraffic(id: String, upload: Long, download: Long) {
+        require(upload >= 0 && download >= 0)
+        val day = LocalDate.now()
+        fun apply(s: ServerStore): ServerStore {
+            val rollover = day != trafficDate
+            val nodes = s.servers.map { node ->
+                val current = if (rollover) node.copy(todayUploadBytes = 0, todayDownloadBytes = 0) else node
+                if (node.id != id) current else current.copy(
+                    uploadBytes = Math.addExact(current.uploadBytes, upload),
+                    downloadBytes = Math.addExact(current.downloadBytes, download),
+                    todayUploadBytes = Math.addExact(current.todayUploadBytes, upload),
+                    todayDownloadBytes = Math.addExact(current.todayDownloadBytes, download))
+            }
+            trafficDate = day
+            return s.copy(servers = nodes)
+        }
+        if (sqlite == null) return mutateAndPersist(::apply)
+        synchronized(lock) {
+            if (_store.value.servers.none { it.id == id }) return
+            _store.value = apply(_store.value)
+            // Once accepted, the buffer owns retries. Do not ask the sampler for the same delta twice.
+            runCatching { traffic.add(id, day, upload, download) }.onFailure(::logFlushFailure)
+            scheduleFlush()
+        }
+    }
+
+    private fun scheduleFlush() {
+        if (flushTask != null) return
+        flushTask = ioExecutor.schedule({
+            synchronized(lock) {
+                flushTask = null
+                runCatching { traffic.forceFlush() }.onFailure { logFlushFailure(it); scheduleFlush() }
+            }
+        }, 30, TimeUnit.SECONDS)
+    }
+
+    private fun logFlushFailure(error: Throwable) {
+        Logger.getLogger(ServerRepository::class.java.name).log(Level.WARNING, "Traffic write pending retry", error)
+    }
+
+    fun flushTrafficBuffer() = synchronized(lock) { traffic.forceFlush() }
+
+    fun updateProbeMetricsBatch(updates: Map<String, NodeProbeMetric>) = mutateAsync { s ->
+        s.copy(servers = s.servers.map { updates[it.id]?.applyTo(it) ?: it })
     }
 
     fun select(id: String) = mutateAsync { it.copy(selectedId = id) }
@@ -89,13 +139,45 @@ class ServerRepository(private val file: File) {
     }
 
     /** 按完整连接配置去重，忽略显示名、所属分组和测速结果。 */
+    private fun ServerProfile.identity() = cold().copy(
+        id = "", name = "", subscriptionId = null, groupId = null, manuallyAdded = false)
+
+    private fun ServerProfile.withHistory(old: ServerProfile) = copy(
+        id = old.id, uploadBytes = old.uploadBytes, downloadBytes = old.downloadBytes,
+        todayUploadBytes = old.todayUploadBytes, todayDownloadBytes = old.todayDownloadBytes,
+        latencyMs = old.latencyMs, udpLatencyMs = old.udpLatencyMs, speedMbps = old.speedMbps,
+        lastLatencyKind = old.lastLatencyKind, exitIpInfo = old.exitIpInfo)
+
     fun dedupe(): Int {
-        val seen = HashSet<ServerProfile>()
-        val kept = _store.value.servers.filter { seen.add(it.copy(id = "", name = "", subscriptionId = null, groupId = null, latencyMs = null, manuallyAdded = false)) }
-        val removed = _store.value.servers.size - kept.size
-        if (removed > 0) mutate { s -> s.copy(servers = kept) }
+        var removed = 0
+        mutate { s ->
+            val kept = linkedMapOf<ServerProfile, ServerProfile>()
+            var selected = s.selectedId
+            for (node in s.servers) {
+                val first = kept.getOrPut(node.identity()) { node }
+                if (node.id == selected) selected = first.id
+            }
+            removed = s.servers.size - kept.size
+            s.copy(servers = kept.values.toList(), selectedId = selected)
+        }
         return removed
-     }
+    }
+
+    fun pauseSubscriptionToLocalGroup(id: String) = mutate { s ->
+        val sub = s.subscriptions.first { it.id == id }
+        val group = LocalGroup(id, sub.name, sub.sort, sub.frontNodeId, sub.landingNodeId,
+            managedNodeIds = s.servers.filter { it.subscriptionId == id && !it.manuallyAdded }.map { it.id },
+            pausedSubscription = sub.copy(enabled = false))
+        s.copy(subscriptions = s.subscriptions - sub, localGroups = s.localGroups + group,
+            servers = s.servers.map { if (it.subscriptionId == id) it.copy(subscriptionId = null, groupId = id) else it })
+    }
+
+    fun saveSubscriptionOptions(subscription: Subscription) = mutate { s ->
+        com.iceflow.data.HttpsDownload.validateHeaders(subscription.customHeaders)
+        com.iceflow.data.model.SubscriptionUrl.requireHttpsUri(subscription.url)
+        listOf(subscription.includeRegex, subscription.excludeRegex).forEach { Regex(it) }
+        s.copy(subscriptions = s.subscriptions.map { if (it.id == subscription.id) subscription else it })
+    }
 
     fun addLocalGroup(name: String) = mutate { s -> s.copy(localGroups = s.localGroups + LocalGroup(name = name.trim())) }
 
@@ -165,10 +247,14 @@ class ServerRepository(private val file: File) {
             require(node.subscriptionId != config.id && node.groupId != config.id) { "请选择本分组以外的前置或落地节点" }
         }
         val old = s.subscriptions.firstOrNull { it.id == config.id }
-        val subscription = if (config.subscription) (old ?: Subscription(id = config.id, name = config.name.trim(), url = config.url.trim())).copy(
+        val localGroup = s.localGroups.firstOrNull { it.id == config.id }
+        val paused = localGroup?.pausedSubscription
+        val subscription = if (config.subscription) (old ?: paused?.takeIf { it.url == config.url.trim() }?.copy(enabled = true) ?: Subscription(id = config.id, name = config.name.trim(), url = config.url.trim())).copy(
             name = config.name.trim(), url = config.url.trim(), updateIntervalHours = config.intervalHours, sort = config.sort,
             frontNodeId = config.frontNodeId, landingNodeId = config.landingNodeId,
             updatedAt = if (old?.url == config.url.trim()) old.updatedAt else 0,
+            customHeaders = old?.takeIf { it.url == config.url.trim() }?.customHeaders
+                ?: paused?.takeIf { it.url == config.url.trim() }?.customHeaders.orEmpty(),
         ) else null
         val locals = if (subscription == null) {
             if (s.localGroups.any { it.id == config.id }) s.localGroups.map { if (it.id == config.id) it.copy(name = config.name.trim(), sort = config.sort, frontNodeId = config.frontNodeId, landingNodeId = config.landingNodeId, balanceStrategy = config.balanceStrategy, balanceNodeIds = config.balanceNodeIds, balanceTestUrl = config.balanceTestUrl.trim(), balanceIntervalSeconds = config.balanceIntervalSeconds) else it }
@@ -179,7 +265,9 @@ class ServerRepository(private val file: File) {
         } else s.subscriptions.filterNot { it.id == config.id }
         s.copy(localGroups = locals, subscriptions = subscriptions, servers = s.servers.map { server ->
             when {
-                subscription != null && server.groupId == config.id -> server.copy(groupId = null, subscriptionId = config.id)
+                subscription != null && server.groupId == config.id -> server.copy(
+                    groupId = null, subscriptionId = config.id, manuallyAdded = server.manuallyAdded ||
+                        (paused != null && server.id !in localGroup.managedNodeIds))
                 subscription == null && server.subscriptionId == config.id -> server.copy(subscriptionId = null, groupId = config.id)
                 else -> server
             }
@@ -238,23 +326,29 @@ class ServerRepository(private val file: File) {
     /** 新增或更新订阅，并用新节点替换该订阅下的旧节点。 */
     fun upsertSubscription(url: String, name: String, servers: List<ServerProfile>, expectedId: String? = null, userInfo: String? = null, downloadedBytes: Long = 0) = mutate { s ->
         val existing = s.subscriptions.firstOrNull { it.url == url && (expectedId == null || it.id == expectedId) }
-        if (expectedId != null && existing == null) return@mutate s
+        if (expectedId != null && existing?.enabled != true) return@mutate s
         val sub = (existing ?: Subscription(name = name, url = url)).copy(
             updatedAt = System.currentTimeMillis(),
-            uploadBytes = parseTrafficHeader(userInfo, "upload"),
-            downloadBytes = parseTrafficHeader(userInfo, "download"),
+            uploadBytes = trafficHeader(userInfo, "upload"),
+            downloadBytes = trafficHeader(userInfo, "download"),
             downloadedConfigBytes = downloadedBytes,
+            totalBytes = trafficHeader(userInfo, "total"),
+            expireAt = trafficHeader(userInfo, "expire"),
         )
         val previous = s.servers.filter { it.subscriptionId == sub.id && !it.manuallyAdded }
-        val available = previous.toMutableList()
-        // Keep stable IDs for unambiguous nodes referenced by other groups. Never
-        // silently substitute an unrelated node when the provider removes it.
-        val tagged = servers.map { incoming ->
-            fun ServerProfile.identity() = copy(id = "", name = "", subscriptionId = null, groupId = null, latencyMs = null)
-            val exact = available.filter { it.identity() == incoming.identity() }
-            val match = exact.singleOrNull() ?: available.filter { it.name == incoming.name && it.protocol == incoming.protocol && it.address == incoming.address && it.port == incoming.port }.singleOrNull()
-            if (match != null) available.remove(match)
-            incoming.copy(id = match?.id ?: incoming.id, subscriptionId = sub.id, groupId = null, manuallyAdded = false)
+        val include = sub.includeRegex.takeIf { it.isNotBlank() }?.toRegex()
+        val exclude = sub.excludeRegex.takeIf { it.isNotBlank() }?.toRegex()
+        fun ServerProfile.endpoint() = listOf(name, protocol, address, port)
+        val identities = previous.groupBy { it.identity() }
+        val endpoints = previous.groupBy { it.endpoint() }
+        val used = hashSetOf<String>()
+        val tagged = servers.filter {
+            include?.containsMatchIn(it.name) != false && exclude?.containsMatchIn(it.name) != true
+        }.map { incoming ->
+            val match = identities[incoming.identity()]?.singleOrNull()
+                ?: endpoints[incoming.endpoint()]?.singleOrNull()
+            val node = if (match != null && used.add(match.id)) incoming.withHistory(match) else incoming
+            node.copy(subscriptionId = sub.id, groupId = null, manuallyAdded = false)
         }
         val others = s.servers.filterNot { it.subscriptionId == sub.id && !it.manuallyAdded }
         val all = others + tagged
@@ -265,14 +359,21 @@ class ServerRepository(private val file: File) {
         )
     }
 
-    private fun parseTrafficHeader(value: String?, key: String): Long {
-        return value.orEmpty().split(';').mapNotNull { part ->
-            val pair = part.trim().split('=', limit = 2)
-            if (pair.size == 2 && pair[0].equals(key, true)) pair[1].toLongOrNull() else null
-        }.firstOrNull() ?: 0L
-    }
-
     private fun load(): ServerStore {
+        if (sqlite != null) {
+            try {
+                sqlite.migrateFromLegacyJsonIfNeeded(file, backup)
+            } catch (e: InvalidLegacyStore) {
+                unreadable = true
+                recoveryMessage = e.message
+                return ServerStore()
+            }
+            val original = sqlite.load()
+            val converted = migrateLegacyAnyTls(original)
+            if (converted != original) sqlite.save(converted)
+            return if (converted.selectedGroupId == null && converted.localGroups.isNotEmpty())
+                converted.copy(selectedGroupId = converted.localGroups.first().id) else converted
+        }
         val primary = runCatching { json.decodeFromString<ServerStore>(file.readText()) }.getOrNull()
         val recovered = if (primary == null) runCatching { json.decodeFromString<ServerStore>(backup.readText()) }.getOrNull() else null
         if (recovered != null) recoveryMessage = "节点文件读取失败，已从上一次有效副本恢复"
@@ -354,8 +455,20 @@ class ServerRepository(private val file: File) {
                 check(!unreadable) { recoveryMessage.orEmpty() }
                 val current = _store.value
                 val changed = block(current)
-                val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key })
-                if (!force && next == current && file.exists()) return
+                val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key },
+                    localGroups = changed.localGroups.map { group ->
+                        if (group.managedNodeIds.isEmpty()) group else group.copy(
+                            managedNodeIds = group.managedNodeIds.filter { id -> changed.servers.any { it.id == id && it.groupId == group.id } })
+                    })
+                if (!force && next == current && (sqlite != null || file.exists())) return
+                if (sqlite != null) {
+                    traffic.forceFlush()
+                    sqlite.save(next, replace = force)
+                    _store.value = next
+                    stateVersion++
+                    persistedVersion = stateVersion
+                    return
+                }
                 file.parentFile?.mkdirs()
                 // Back up the decoded state, never a damaged primary file.
                 writeAtomic(backup, json.encodeToString(ServerStore.serializer(), current))
@@ -396,7 +509,7 @@ class ServerRepository(private val file: File) {
             val current = _store.value
             val changed = block(current)
             val next = changed.copy(groupOrder = changed.orderedGroups.map { it.key })
-            if (next != current || !file.exists()) {
+            if (next != current || (sqlite == null && !file.exists())) {
                 _store.value = next
                 stateVersion++
             }
@@ -448,10 +561,12 @@ class ServerRepository(private val file: File) {
                     }
                     if (snapshot != null) {
                         attemptedVersion = snapshotVersion
-                        file.parentFile?.mkdirs()
-                        val content = json.encodeToString(ServerStore.serializer(), snapshot)
-                        writeAtomic(backup, content)
-                        writeAtomic(file, content)
+                        if (sqlite != null) sqlite.save(snapshot) else {
+                            file.parentFile?.mkdirs()
+                            val content = json.encodeToString(ServerStore.serializer(), snapshot)
+                            writeAtomic(backup, content)
+                            writeAtomic(file, content)
+                        }
                         synchronized(lock) {
                             persistedVersion = maxOf(persistedVersion, snapshotVersion)
                         }

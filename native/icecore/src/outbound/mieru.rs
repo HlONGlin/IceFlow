@@ -19,9 +19,11 @@ use std::{
 };
 
 use bytes::Buf;
-use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305};
 use rand::Rng;
-use ring::pbkdf2;
+use ring::{
+    aead::{Aad, LessSafeKey, Nonce as AeadNonce, Tag, UnboundKey, CHACHA20_POLY1305},
+    pbkdf2,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -191,6 +193,7 @@ fn copy_dial_error(error: &CoreError) -> CoreError {
         CoreError::Unsupported(message) => CoreError::Unsupported(message.clone()),
         CoreError::Protocol(message) => CoreError::Protocol(message.clone()),
         CoreError::Tls(message) => CoreError::Tls(message.clone()),
+        CoreError::Tun(message) => CoreError::Tun(message.clone()),
         CoreError::OutboundNotFound(name) => CoreError::OutboundNotFound(name.clone()),
         CoreError::AuthFailed => CoreError::AuthFailed,
         CoreError::Rejected => CoreError::Rejected,
@@ -604,7 +607,74 @@ fn unix_time() -> io::Result<u64> {
         .as_secs())
 }
 
-fn cipher_at(password: &[u8; 32], time: u64) -> XChaCha20Poly1305 {
+#[derive(Clone)]
+pub(super) struct MieruCipher {
+    key: [u8; 32],
+}
+
+impl MieruCipher {
+    fn subkey(&self, prefix: &[u8; 16]) -> LessSafeKey {
+        let derived = hchacha20(&self.key, prefix);
+        LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, &derived).expect("32-byte ChaCha20-Poly1305 key"),
+        )
+    }
+}
+
+fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    #[inline(always)]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+
+    let mut s = [0u32; 16];
+    s[0] = 0x6170_7865;
+    s[1] = 0x3320_646e;
+    s[2] = 0x7962_2d32;
+    s[3] = 0x6b20_6574;
+    for i in 0..8 {
+        s[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for i in 0..4 {
+        s[12 + i] = u32::from_le_bytes(nonce16[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for _ in 0..10 {
+        qr(&mut s, 0, 4, 8, 12);
+        qr(&mut s, 1, 5, 9, 13);
+        qr(&mut s, 2, 6, 10, 14);
+        qr(&mut s, 3, 7, 11, 15);
+        qr(&mut s, 0, 5, 10, 15);
+        qr(&mut s, 1, 6, 11, 12);
+        qr(&mut s, 2, 7, 8, 13);
+        qr(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&s[i].to_le_bytes());
+        out[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&s[12 + i].to_le_bytes());
+    }
+    out
+}
+
+#[inline(always)]
+fn ietf_nonce(nonce: &[u8; NONCE]) -> AeadNonce {
+    let mut raw = [0u8; 12];
+    raw[4..12].copy_from_slice(&nonce[16..24]);
+    AeadNonce::assume_unique_for_key(raw)
+}
+
+fn cipher_at(password: &[u8; 32], time: u64) -> MieruCipher {
     let rounded = (time + 60) / 120 * 120;
     let salt = Sha256::digest(rounded.to_be_bytes());
     let mut key = [0; 32];
@@ -615,7 +685,7 @@ fn cipher_at(password: &[u8; 32], time: u64) -> XChaCha20Poly1305 {
         password,
         &mut key,
     );
-    XChaCha20Poly1305::new((&key).into())
+    MieruCipher { key }
 }
 
 #[cfg(all(test, feature = "full"))]
@@ -659,26 +729,45 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn seal(
-    cipher: &XChaCha20Poly1305,
+fn seal_with_key(
+    key: &LessSafeKey,
     nonce: &[u8; NONCE],
     plain: &[u8],
     wire: &mut Vec<u8>,
 ) -> io::Result<()> {
     let start = wire.len();
     wire.extend_from_slice(plain);
-    let tag = cipher
-        .encrypt_in_place_detached(nonce.into(), b"", &mut wire[start..])
+    let tag = key
+        .seal_in_place_separate_tag(ietf_nonce(nonce), Aad::empty(), &mut wire[start..])
         .map_err(|_| invalid("Mieru encryption failed"))?;
-    wire.extend_from_slice(&tag);
+    wire.extend_from_slice(tag.as_ref());
     Ok(())
 }
 
-fn open(cipher: &XChaCha20Poly1305, nonce: &[u8; NONCE], wire: &mut [u8]) -> io::Result<()> {
-    let (body, tag) = wire.split_at_mut(wire.len() - TAG);
-    cipher
-        .decrypt_in_place_detached(nonce.into(), b"", body, (&*tag).into())
-        .map_err(|_| invalid("Mieru authentication failed"))
+fn open_with_key(key: &LessSafeKey, nonce: &[u8; NONCE], wire: &mut [u8]) -> io::Result<()> {
+    let split = wire.len() - TAG;
+    let (body, tag_bytes) = wire.split_at_mut(split);
+    let tag = Tag::from(<[u8; TAG]>::try_from(&*tag_bytes).unwrap());
+    key.open_in_place_separate_tag(ietf_nonce(nonce), Aad::empty(), tag, body, 0..)
+        .map_err(|_| invalid("Mieru authentication failed"))?;
+    Ok(())
+}
+
+fn seal(
+    cipher: &MieruCipher,
+    nonce: &[u8; NONCE],
+    plain: &[u8],
+    wire: &mut Vec<u8>,
+) -> io::Result<()> {
+    let prefix: &[u8; 16] = nonce[..16].try_into().unwrap();
+    let key = cipher.subkey(prefix);
+    seal_with_key(&key, nonce, plain, wire)
+}
+
+fn open(cipher: &MieruCipher, nonce: &[u8; NONCE], wire: &mut [u8]) -> io::Result<()> {
+    let prefix: &[u8; 16] = nonce[..16].try_into().unwrap();
+    let key = cipher.subkey(prefix);
+    open_with_key(&key, nonce, wire)
 }
 
 #[derive(Clone, Copy)]
@@ -823,13 +912,25 @@ impl Metadata {
 
     fn seal_body(
         self,
-        cipher: &XChaCha20Poly1305,
+        cipher: &MieruCipher,
+        nonce: &[u8; NONCE],
+        data: &[u8],
+        frame: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let prefix: &[u8; 16] = nonce[..16].try_into().unwrap();
+        let key = cipher.subkey(prefix);
+        self.seal_body_with_key(&key, nonce, data, frame)
+    }
+
+    fn seal_body_with_key(
+        self,
+        key: &LessSafeKey,
         nonce: &[u8; NONCE],
         data: &[u8],
         frame: &mut Vec<u8>,
     ) -> io::Result<()> {
         let start = frame.len();
-        seal(cipher, nonce, data, frame)?;
+        seal_with_key(key, nonce, data, frame)?;
         if let Some(layout) = self.low_entropy {
             layout.expand(frame, start);
         }
@@ -838,7 +939,18 @@ impl Metadata {
 
     fn open_body(
         self,
-        cipher: &XChaCha20Poly1305,
+        cipher: &MieruCipher,
+        nonce: &[u8; NONCE],
+        frame: &mut [u8],
+    ) -> io::Result<usize> {
+        let prefix: &[u8; 16] = nonce[..16].try_into().unwrap();
+        let key = cipher.subkey(prefix);
+        self.open_body_with_key(&key, nonce, frame)
+    }
+
+    fn open_body_with_key(
+        self,
+        key: &LessSafeKey,
         nonce: &[u8; NONCE],
         frame: &mut [u8],
     ) -> io::Result<usize> {
@@ -847,28 +959,46 @@ impl Metadata {
             Some(layout) => layout.shrink(frame)?,
             None => self.len,
         };
-        open(cipher, nonce, &mut frame[..len + TAG])?;
+        open_with_key(key, nonce, &mut frame[..len + TAG])?;
         Ok(len)
     }
 }
 
 struct WireCodec {
-    cipher: XChaCha20Poly1305,
+    cipher: MieruCipher,
     username: String,
     send: Option<[u8; NONCE]>,
     recv: Option<[u8; NONCE]>,
+    send_key: Option<([u8; 16], LessSafeKey)>,
+    recv_key: Option<([u8; 16], LessSafeKey)>,
     pattern: Arc<pattern::Pattern>,
 }
 
 impl WireCodec {
-    fn new(cipher: XChaCha20Poly1305, username: String) -> Self {
+    fn new(cipher: MieruCipher, username: String) -> Self {
         Self {
             cipher,
             username,
             send: None,
             recv: None,
+            send_key: None,
+            recv_key: None,
             pattern: Arc::default(),
         }
+    }
+
+    #[inline]
+    fn cached_key<'a>(
+        cipher: &MieruCipher,
+        slot: &'a mut Option<([u8; 16], LessSafeKey)>,
+        nonce: &[u8; NONCE],
+    ) -> &'a LessSafeKey {
+        let prefix: [u8; 16] = nonce[..16].try_into().unwrap();
+        let matches = slot.as_ref().is_some_and(|(cached, _)| *cached == prefix);
+        if !matches {
+            *slot = Some((prefix, cipher.subkey(&prefix)));
+        }
+        &slot.as_ref().unwrap().1
     }
 
     fn write(&mut self, mut meta: Metadata, data: &[u8], wire: &mut Vec<u8>) -> io::Result<()> {
@@ -878,21 +1008,25 @@ impl WireCodec {
         let nonce = match self.send.as_mut() {
             Some(nonce) => {
                 advance_nonce(nonce)?;
-                nonce
+                *nonce
             }
             None => {
                 let nonce = patterned_nonce(&self.username, &self.pattern, false);
                 wire.extend_from_slice(&nonce);
-                self.send.insert(nonce)
+                *self.send.insert(nonce)
             }
         };
-        seal(&self.cipher, nonce, &header, wire)?;
+        let key = Self::cached_key(&self.cipher, &mut self.send_key, &nonce);
+        seal_with_key(key, &nonce, &header, wire)?;
         if meta.prefix != 0 {
             append_suffix(wire, meta.prefix);
         }
         if !data.is_empty() {
+            let nonce = self.send.as_mut().unwrap();
             advance_nonce(nonce)?;
-            meta.seal_body(&self.cipher, nonce, data, wire)?;
+            let next_nonce = *nonce;
+            let key = Self::cached_key(&self.cipher, &mut self.send_key, &next_nonce);
+            meta.seal_body_with_key(key, &next_nonce, data, wire)?;
         }
         if meta.suffix != 0 {
             append_suffix(wire, meta.suffix);
@@ -907,15 +1041,16 @@ impl WireCodec {
         let nonce = match self.recv.as_mut() {
             Some(nonce) => {
                 advance_nonce(nonce)?;
-                nonce
+                *nonce
             }
             None => {
                 let (nonce, metadata) = wire.split_at_mut(NONCE);
                 wire = metadata;
-                self.recv.insert((&*nonce).try_into().unwrap())
+                *self.recv.insert((&*nonce).try_into().unwrap())
             }
         };
-        open(&self.cipher, nonce, wire)?;
+        let key = Self::cached_key(&self.cipher, &mut self.recv_key, &nonce);
+        open_with_key(key, &nonce, wire)?;
         Metadata::decode(wire)
     }
 
@@ -925,6 +1060,8 @@ impl WireCodec {
         }
         let nonce = self.recv.as_mut().unwrap();
         advance_nonce(nonce)?;
-        meta.open_body(&self.cipher, nonce, &mut frame[meta.prefix..])
+        let next_nonce = *nonce;
+        let key = Self::cached_key(&self.cipher, &mut self.recv_key, &next_nonce);
+        meta.open_body_with_key(key, &next_nonce, &mut frame[meta.prefix..])
     }
 }

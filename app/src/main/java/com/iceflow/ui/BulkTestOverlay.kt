@@ -1,5 +1,10 @@
 package com.iceflow.ui
 
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.iceflow.ui.component.IceStatusPill
+import com.iceflow.ui.component.IcePillTone
+import com.iceflow.i18n.LocalLanguage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,11 +23,22 @@ import com.iceflow.data.model.ServerProfile
 import com.iceflow.i18n.T
 import com.iceflow.ui.theme.IceRadius
 
-@Composable internal fun BulkTestOverlay(state: BulkTestState, dismiss: () -> Unit) {
+@Composable internal fun BulkTestOverlay(state: BulkTestState, dismiss: () -> Unit, onCancel: () -> Unit = {}) {
+    val lang = LocalLanguage.current.tag
+    val available = state.results.values.count { it >= 0 }
+    val timedOut = state.results.size - available
+    val pending = (state.nodes.size - state.completed).coerceAtLeast(0)
     val colors = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
+    Dialog(
+        onDismissRequest = { if (!state.testing) dismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !state.testing,
+            dismissOnClickOutside = !state.testing,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
         Surface(
-            Modifier.fillMaxWidth().padding(horizontal = 28.dp).heightIn(min = 180.dp, max = 620.dp),
+            Modifier.padding(16.dp).widthIn(max = 480.dp).fillMaxWidth().heightIn(max = 620.dp),
             shape = RoundedCornerShape(IceRadius.panel),
             color = colors.surface,
             shadowElevation = 16.dp,
@@ -35,6 +51,17 @@ import com.iceflow.ui.theme.IceRadius
                     }
                     if (!state.testing) IconButton(dismiss) { Icon(Icons.Default.Close, T("common.close"), tint = colors.primary) }
                 }
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val ok = when (lang) { "en" -> "Available"; else -> "可用" }
+                    val wait = when (lang) { "en" -> "Pending"; "zh-TW" -> "待測"; else -> "待测" }
+                    IceStatusPill("$ok $available", IcePillTone.SUCCESS)
+                    IceStatusPill(T("latency.timeout") + " $timedOut", IcePillTone.ERROR)
+                    IceStatusPill("$wait $pending", IcePillTone.MUTED)
+                }
                 if (state.testing) {
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(
@@ -46,6 +73,11 @@ import com.iceflow.ui.theme.IceRadius
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(state.nodes, key = { it.id }) { node -> BulkResultRow(node, state) }
+                }
+                if (state.testing) {
+                    OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        Text(when (lang) { "en" -> "Cancel test"; "zh-TW" -> "取消測速"; else -> "取消测速" })
+                    }
                 }
             }
         }

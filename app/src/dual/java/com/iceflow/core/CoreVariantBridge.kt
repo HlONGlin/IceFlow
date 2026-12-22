@@ -8,6 +8,7 @@ import com.iceflow.data.model.AppLanguage
 import com.iceflow.data.model.AppSettings
 import com.iceflow.data.model.ServerProfile
 import com.iceflow.data.model.ServerStore
+import com.iceflow.service.AndroidUidResolver
 import com.iceflow.service.VpnErrorType
 import java.io.File
 
@@ -28,9 +29,16 @@ internal object CoreVariantBridge {
     val isReady: Boolean get() = IceCoreBridge.isAvailable
     val stopFailureName: String get() = "IceCore"
     val supportsMieruProtobuf: Boolean get() = IceCoreBridge.isAvailable
+    val supportsHotReload: Boolean get() = IceCoreBridge.isAvailable
+    val supportsAppLock: Boolean get() = IceCoreBridge.isAvailable
+    val supportsLiveConnections: Boolean get() = IceCoreBridge.isAvailable
 
     fun registerVpnService(service: VpnService?) {
         IceCoreBridge.setVpnService(service)
+    }
+
+    fun registerUidResolver(resolver: AndroidUidResolver?) {
+        IceCoreBridge.setUidResolver(resolver)
     }
 
     fun onNetworkChange() {
@@ -77,6 +85,20 @@ internal object CoreVariantBridge {
     /** Phase 1: start IceCore engine before VpnService establishes TUN. */
     fun start(config: String) = IceCoreBridge.start(config)
 
+    /** Zero-downtime hot reload preserving Android's TUN descriptor. */
+    fun reload(config: String, closeExisting: Boolean) = IceCoreBridge.reload(config, closeExisting)
+
+    fun updateAppLocksJson(configJson: String): String = IceCoreBridge.updateAppLocks(configJson)
+
+    fun appLockDiagnosticsJson(): String = IceCoreBridge.appLockDiagnostics()
+
+    fun connectionsSnapshotJson(): String = IceCoreBridge.connectionsSnapshot()
+
+    fun closeConnection(id: String): Boolean = IceCoreBridge.closeConnection(id)
+
+    fun closeConnections(filterKind: String, filterValue: String = ""): String =
+        IceCoreBridge.closeConnections(filterKind, filterValue)
+
     /**
      * Phase 2: attach Android VpnService TUN fd to the running IceCore engine.
      * Borrows [fd] (native calls libc::dup and owns only its duplicate); the service
@@ -121,6 +143,18 @@ internal object CoreVariantBridge {
     ): Int {
         val config = buildConfig(profile, settings, includeInbound = false, store = store)
         return IceCoreBridge.measureDelay(config, IceCoreConfigBuilder.PROXY_TAG, url, timeoutMs)
+    }
+
+    fun probeUdp(
+        profile: ServerProfile,
+        settings: AppSettings,
+        store: ServerStore?,
+        dnsHost: String = "1.1.1.1",
+        dnsPort: Int = 53,
+        timeoutMs: Long = 4_000L,
+    ): Int {
+        val config = buildConfig(profile, settings, includeInbound = false, store = store)
+        return IceCoreBridge.probeUdp(config, IceCoreConfigBuilder.PROXY_TAG, dnsHost, dnsPort, timeoutMs)
     }
 
     fun failureMessage(type: VpnErrorType, language: AppLanguage): String? = null

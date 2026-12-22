@@ -63,9 +63,17 @@ private fun themedColorScheme(accent: Color, secondary: Color, dark: Boolean): C
         else -> ObsidianBlackColors.primarySoft
     },
     secondary = secondary,
+    secondaryContainer = when (accent) {
+        LightBlueColors.primary -> Color(0xFF12324A)
+        MintGreenColors.primary -> Color(0xFF123C31)
+        SakuraPinkColors.primary -> Color(0xFF472333)
+        PeachOrangeColors.primary -> Color(0xFF4A2D1A)
+        else -> ObsidianBlackColors.primarySoft
+    },
     onPrimary = Color.White,
     onPrimaryContainer = Color.White,
     onSecondary = Color.White,
+    onSecondaryContainer = Color.White,
     onBackground = Color.White,
     onSurface = Color.White,
     onSurfaceVariant = Color(0xFFB3B3B3),
@@ -85,9 +93,17 @@ private fun themedColorScheme(accent: Color, secondary: Color, dark: Boolean): C
         else -> Color(0xFFE5F3FF)
     },
     secondary = secondary,
+    secondaryContainer = when (accent) {
+        LightBlueColors.primary -> LightBlueColors.primarySoft
+        MintGreenColors.primary -> MintGreenColors.primarySoft
+        SakuraPinkColors.primary -> SakuraPinkColors.primarySoft
+        PeachOrangeColors.primary -> PeachOrangeColors.primarySoft
+        else -> Color(0xFFE5F3FF)
+    },
     onPrimary = Color.White,
     onPrimaryContainer = accent,
     onSecondary = Color.White,
+    onSecondaryContainer = accent,
     onBackground = Color(0xFF1C1C1E),
     onSurface = Color(0xFF1C1C1E),
     onSurfaceVariant = Color(0xFF6B6B6F),

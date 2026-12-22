@@ -22,6 +22,11 @@ pub struct RouteDecision {
     pub payload: String,
 }
 
+pub(crate) enum RouteLookup {
+    Matched(RouteDecision),
+    NeedIp,
+}
+
 pub struct Router {
     mode: RoutingMode,
     default_proxy: String,
@@ -34,6 +39,8 @@ pub struct Router {
     geo: Option<Arc<GeoMatcher>>,
     has_process_rules: bool,
     has_domain_rules: bool,
+    first_ip_rule: Option<usize>,
+    first_ip_can_match_on_missing: bool,
 }
 
 enum Predicate {
@@ -50,6 +57,7 @@ enum Predicate {
     GeoIp(String),
     ProcessName(String),
     ProcessPath(String),
+    ProcessDir(String),
     Network(Network),
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
@@ -179,6 +187,9 @@ impl Predicate {
             ProcessName if !value.is_empty() => {
                 ("PROCESS-NAME", Self::ProcessName(value.to_lowercase()))
             }
+            ProcessDir if !value.is_empty() => {
+                ("PROCESS-DIR", Self::ProcessDir(normalize_path(value)))
+            }
             ProcessPath if !value.is_empty() => {
                 ("PROCESS-PATH", Self::ProcessPath(normalize_path(value)))
             }
@@ -243,12 +254,35 @@ impl Predicate {
 
     fn uses_process(&self) -> bool {
         match self {
-            Self::ProcessName(_) | Self::ProcessPath(_) => true,
+            Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessDir(_) => true,
             Self::And(predicates) | Self::Or(predicates) => {
                 predicates.iter().any(Self::uses_process)
             }
             Self::RuleSet(set) => set.uses_process,
             Self::Not(predicate) => predicate.uses_process(),
+            _ => false,
+        }
+    }
+
+    fn negates_destination_ip(&self) -> bool {
+        match self {
+            Self::Not(child) => child.uses_destination_ip(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::negates_destination_ip)
+            }
+            Self::RuleSet(set) => set.negates_destination_ip,
+            _ => false,
+        }
+    }
+
+    fn uses_destination_ip(&self) -> bool {
+        match self {
+            Self::Destination(_) | Self::GeoIp(_) => true,
+            Self::And(predicates) | Self::Or(predicates) => {
+                predicates.iter().any(Self::uses_destination_ip)
+            }
+            Self::RuleSet(set) => set.uses_destination_ip,
+            Self::Not(predicate) => predicate.uses_destination_ip(),
             _ => false,
         }
     }
@@ -278,22 +312,12 @@ impl Predicate {
                 process.eq_ignore_ascii_case(name)
                     || (!process.is_ascii() && process.to_lowercase() == *name)
             }),
-            Self::ProcessPath(path) => ctx.process_path.is_some_and(|process| {
-                if process.is_ascii() {
-                    process
-                        .bytes()
-                        .map(|b| {
-                            if b == b'/' {
-                                b'\\'
-                            } else {
-                                b.to_ascii_lowercase()
-                            }
-                        })
-                        .eq(path.bytes())
-                } else {
-                    normalize_path(process) == *path
-                }
-            }),
+            Self::ProcessDir(dir) => ctx
+                .process_path
+                .is_some_and(|path| crate::process::in_dir(path, dir)),
+            Self::ProcessPath(path) => ctx
+                .process_path
+                .is_some_and(|process| normalize_path(process) == *path),
             Self::Match => true,
             Self::Network(network) => ctx.meta.network == *network,
             Self::And(predicates) => predicates.iter().all(|predicate| predicate.matches(ctx)),
@@ -317,9 +341,7 @@ impl Predicate {
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    path.replace('/', "\\").to_lowercase()
-}
+use crate::process::normalize_path;
 
 struct CompiledRuleSet {
     id: usize,
@@ -327,6 +349,8 @@ struct CompiledRuleSet {
     height: usize,
     uses_domain: bool,
     uses_process: bool,
+    uses_destination_ip: bool,
+    negates_destination_ip: bool,
 }
 
 struct RuleSets<'a> {
@@ -369,6 +393,8 @@ impl RuleSets<'_> {
             height: predicates.iter().map(Predicate::height).max().unwrap_or(0),
             uses_domain: predicates.iter().any(Predicate::uses_domain),
             uses_process: predicates.iter().any(Predicate::uses_process),
+            uses_destination_ip: predicates.iter().any(Predicate::uses_destination_ip),
+            negates_destination_ip: predicates.iter().any(Predicate::negates_destination_ip),
             predicates,
         });
         self.compiled.insert(name.to_owned(), set.clone());
@@ -538,6 +564,8 @@ impl Router {
             geo,
             has_process_rules: false,
             has_domain_rules: false,
+            first_ip_rule: None,
+            first_ip_can_match_on_missing: false,
         };
 
         let mut sets = RuleSets {
@@ -559,6 +587,10 @@ impl Router {
                 })?;
             router.has_process_rules |= predicate.uses_process();
             router.has_domain_rules |= predicate.uses_domain();
+            if router.first_ip_rule.is_none() && predicate.uses_destination_ip() {
+                router.first_ip_rule = Some(index);
+                router.first_ip_can_match_on_missing = predicate.negates_destination_ip();
+            }
             router.decisions.push(RouteDecision {
                 target: rule.target.clone(),
                 rule: name.into(),
@@ -624,6 +656,50 @@ impl Router {
             None,
             &[],
         )
+    }
+
+    pub(crate) fn route_or_need_ip(
+        &self,
+        mode: RoutingMode,
+        meta: &SessionMeta,
+        process: (Option<&str>, Option<&str>),
+        geo: Option<&GeoMatcher>,
+        sniffed_domain: Option<&str>,
+        cached_ips: &[IpAddr],
+    ) -> RouteLookup {
+        if mode != RoutingMode::Rule {
+            return RouteLookup::Matched(self.route_with_context(
+                mode,
+                meta,
+                process,
+                geo,
+                sniffed_domain,
+                cached_ips,
+            ));
+        }
+        let matched = self.match_rule(meta, process, geo, sniffed_domain, cached_ips);
+        if meta.target.ip().is_none()
+            && cached_ips.is_empty()
+            && meta.target.domain().or(sniffed_domain).is_some()
+            // A negated IP test can provisionally match its own index on an
+            // empty address list. Confirm it before accepting that decision.
+            && self.first_ip_rule.is_some_and(|first_ip| {
+                matched.is_none_or(|index| {
+                    index > first_ip || (index == first_ip && self.first_ip_can_match_on_missing)
+                })
+            })
+        {
+            return RouteLookup::NeedIp;
+        }
+        let decision = match matched {
+            Some(index) => self.decisions[index].clone(),
+            None => RouteDecision {
+                target: self.default_proxy.clone(),
+                rule: "MATCH".into(),
+                payload: String::new(),
+            },
+        };
+        RouteLookup::Matched(decision)
     }
 
     pub(crate) fn route_with_context(

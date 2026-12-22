@@ -16,7 +16,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material.icons.filled.Search
+import com.iceflow.ui.component.IceTopBar
+import com.iceflow.ui.component.IceEmptyState
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Link
@@ -71,9 +77,11 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
     fun back() { if (picker) picker = false else if (dirty) discard = true else onDismiss() }
     BackHandler(onBack = ::back)
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = ::back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, T("common.cancel")) }
-            Text(if (picker) T("groups.balance.addServer") else if (balancing) T("groups.loadBalance") else T("groups.chain"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        IceTopBar(
+            title = if (picker) T("groups.balance.addServer") else if (balancing) T("groups.loadBalance") else T("groups.chain"),
+            onBack = ::back,
+            isModal = !picker,
+        ) {
             if (picker) {
                 IconButton(onClick = { picker = false }) { Icon(Icons.Filled.Check, T("common.done")) }
             } else {
@@ -94,20 +102,40 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
             fadeIn(tween(220)) + slideInHorizontally(tween(220)) { direction * it / 8 } togetherWith
                 fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { -direction * it / 8 }
         }, label = "configuration-servers") { selecting ->
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
+            val scroll = rememberScrollState()
+            Column(Modifier.fillMaxSize().then(if (selecting) Modifier else Modifier.verticalScroll(scroll))
+                .padding(horizontal = 16.dp, vertical = 8.dp)) {
                 if (selecting) {
-                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(bottom = 8.dp), label = { Text(T("home.searchHint")) }, singleLine = true)
-                    val candidates = servers.filter { it.id != initial.id && it.composition == null && (query.isBlank() || it.name.contains(query, true) || it.address.contains(query, true)) }
-                    if (candidates.isEmpty()) Text("暂无可添加的服务器配置", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp))
-                    candidates.forEach { server ->
-                        Row(Modifier.fillMaxWidth().clickable {
-                            serverIds = if (server.id in serverIds) serverIds - server.id else serverIds + server.id
-                        }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(server.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(server.protocol.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        label = { Text(T("home.searchHint")) }, singleLine = true,
+                        leadingIcon = { Icon(Icons.Default.Search, null) })
+                    val candidates = remember(servers, initial.id, query) {
+                        servers.filter { it.id != initial.id && it.composition == null &&
+                            (query.isBlank() || it.name.contains(query.trim(), true) || it.address.contains(query.trim(), true)) }
+                    }
+                    val selectedIds = remember(serverIds) { serverIds.toSet() }
+                    LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                        if (candidates.isEmpty()) item {
+                            IceEmptyState(
+                                icon = Icons.Default.Search,
+                                title = if (query.isBlank()) T("groups.pickerEmpty") else T("home.noMatch"),
+                                actionLabel = if (query.isNotBlank()) T("apps.clear") else null,
+                                onAction = if (query.isNotBlank()) ({ query = "" }) else null,
+                            )
+                        }
+                        items(candidates, key = { it.id }) { server ->
+                            val checked = server.id in selectedIds
+                            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .toggleable(value = checked, role = Role.Checkbox) { selected ->
+                                    serverIds = if (selected) serverIds + server.id else serverIds - server.id
+                                }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(server.name, style = MaterialTheme.typography.bodyMedium)
+                                    Text(server.protocol.label, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Checkbox(checked, onCheckedChange = null)
                             }
-                            Checkbox(server.id in serverIds, onCheckedChange = { selected -> serverIds = if (selected) serverIds + server.id else serverIds - server.id })
                         }
                     }
                 } else {
@@ -209,7 +237,7 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
             }
             if (rawMode) {
                 Text(T("editor.rawHint"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                EditorInput("Clash 节点 JSON", raw, { raw = it }, multiline = true)
+                EditorInput("Clash 节点 JSON", raw, { raw = it }, multiline = true, sensitive = true)
             } else {
                 EditorInput(T("editor.name"), profile.name, { value -> edit { it.copy(name = value) } })
                 if (initial.clashConfig == null) EditorChoice(T("editor.protocol"), profile.protocol.label, Protocol.entries.map { it.label }) { index ->
@@ -219,7 +247,7 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
                 EditorInput(T("editor.address"), profile.address, { value -> edit { it.copy(address = value) } }, "域名 / IPv4 / IPv6")
                 EditorInput(T("editor.port"), port, { port = it })
                 if (profile.protocol in listOf(Protocol.VMESS, Protocol.VLESS, Protocol.TUIC)) EditorInput("UUID", profile.uuid, { value -> edit { it.copy(uuid = value) } })
-                if (profile.protocol !in listOf(Protocol.VMESS, Protocol.VLESS, Protocol.WIREGUARD)) EditorInput(T("editor.password"), profile.password, { value -> edit { it.copy(password = value) } })
+                if (profile.protocol !in listOf(Protocol.VMESS, Protocol.VLESS, Protocol.WIREGUARD)) EditorInput(T("editor.password"), profile.password, { value -> edit { it.copy(password = value) } }, sensitive = true)
                 if (profile.protocol in listOf(Protocol.HTTP, Protocol.SOCKS, Protocol.MIERU)) EditorInput(T("editor.username"), profile.username, { value -> edit { it.copy(username = value) } })
                 if (profile.protocol == Protocol.VMESS) EditorInput("Alter ID", alterId, { alterId = it })
                 if (profile.protocol in listOf(Protocol.VMESS, Protocol.SHADOWSOCKS, Protocol.SHADOWSOCKSR)) EditorInput(T("editor.security"), profile.security, { value -> edit { it.copy(security = value) } }, "auto / aes-128-gcm / chacha20-ietf-poly1305")
@@ -264,9 +292,22 @@ internal enum class ManualAddPage { CHAIN_EDITOR, BALANCE_EDITOR }
                         else -> emptyList()
                     }
                     val map = runCatching { NodeEditing.options(options) }.getOrDefault(emptyMap())
-                    keys.forEach { (key, label) -> EditorInput(label, if (profile.protocol == Protocol.WIREGUARD && key == "public-key") profile.publicKey.ifEmpty { map[key].orEmpty() } else map[key].orEmpty(), { value -> val next = map.toMutableMap(); if (value.isEmpty()) next.remove(key) else next[key] = value; options = JsonObject(next.mapValues { JsonPrimitive(it.value) }).toString(); if (profile.protocol == Protocol.WIREGUARD && key == "public-key") edit { it.copy(publicKey = value) } }) }
+                    keys.forEach { (optionKey, label) ->
+                        val publicKey = profile.protocol == Protocol.WIREGUARD && optionKey == "public-key"
+                        val currentValue = map[optionKey].orEmpty()
+                        EditorInput(label, if (publicKey) profile.publicKey.ifEmpty { currentValue } else currentValue,
+                            change = { value ->
+                                val next = map.toMutableMap()
+                                if (value.isEmpty()) next.remove(optionKey) else next[optionKey] = value
+                                options = JsonObject(next.mapValues { JsonPrimitive(it.value) }).toString()
+                                if (publicKey) edit { it.copy(publicKey = value) }
+                            },
+                            sensitive = optionKey in setOf("obfs-password", "private-key", "preshared-key", "pre-shared-key") ||
+                                (profile.protocol == Protocol.HYSTERIA && optionKey == "obfs"),
+                        )
+                    }
                     Text("其他参数（JSON 字符串键值）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    EditorInput("扩展参数 JSON", options, { options = it }, multiline = true)
+                    EditorInput("扩展参数 JSON", options, { options = it }, multiline = true, sensitive = true)
                 }
                 if (initial.subscriptionId != null) Text(T("editor.subscriptionHint"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

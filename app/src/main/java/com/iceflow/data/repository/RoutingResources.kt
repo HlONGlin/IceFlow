@@ -43,22 +43,22 @@ class RoutingResources(private val context: Context) {
         val file = File(context.filesDir, name)
         return "${file.length() / 1024} KiB · " + if (prefs.contains("updated:$name")) java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(prefs.getLong("updated:$name", 0))) else "内置 202610212206"
     }
-    @Synchronized fun update(name: String, source: String) {
+    @Synchronized fun update(name: String, source: String, useProxy: Boolean = true) {
         require(name in names)
         prepare()
         val uri = java.net.URI(source.trim())
         require(uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null) { "资源地址须为 HTTPS .dat 下载链接" }
         val tmp = File(context.filesDir, "$name.download")
         try {
-            val connection = URL(source.trim()).openConnection() as HttpURLConnection
-            connection.connectTimeout = 15000; connection.readTimeout = 30000
-            try {
-                check(connection.responseCode in 200..299) { "下载失败：HTTP ${connection.responseCode}" }
-                connection.inputStream.use { input -> tmp.outputStream().use { out ->
-                    val buffer = ByteArray(32768); var size = 0L
-                    while (true) { val n = input.read(buffer); if (n < 0) break; size += n; check(size <= 64L * 1024 * 1024) { "资源不能超过 64 MiB" }; out.write(buffer, 0, n) }
-                } }
-            } finally { connection.disconnect() }
+            val proxy = if (useProxy) com.iceflow.service.AppHttpClient.activeProxyOrNull() else null
+            com.iceflow.service.AppHttpClient.downloadToFile(
+                url = source.trim(),
+                targetFile = tmp,
+                maxBytes = 64L * 1024 * 1024,
+                proxy = proxy,
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 30_000,
+            )
             CoreVariantBridge.validateRoutingAsset(tmp.absolutePath, name)
             check(tmp.renameTo(File(context.filesDir, name))) { "替换路由资源失败" }
             prefs.edit().putString(name, source.trim()).putLong("updated:$name", System.currentTimeMillis()).apply()

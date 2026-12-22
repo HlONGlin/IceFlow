@@ -1,3 +1,8 @@
+mod app_lock;
+pub use config::{AppLockAction, AppLockConfig, AppLockRule, AppMatcher};
+pub use engine::{
+    AppLockDiagnostics, AppLockUpdateResult, CloseConnectionsResult, ConnectionFilter,
+};
 pub mod config;
 pub mod dns;
 pub mod engine;
@@ -12,6 +17,7 @@ pub mod traits;
 pub mod tun;
 pub mod types;
 
+pub use process::{set_uid_resolver, UidLookupResult, UidResolver};
 #[cfg(target_os = "android")]
 mod socket_protector;
 #[cfg(target_os = "android")]
@@ -68,7 +74,7 @@ pub fn compiled_protocols() -> Vec<&'static str> {
     protocols
 }
 pub use dns::DnsResolver;
-pub use engine::IceCoreEngine;
+pub use engine::{FakeIpFlushResult, IceCoreEngine};
 pub use error::{CoreError, Result};
 pub use geo::GeoMatcher;
 pub use outbound::{probe_outbound_delay, GroupState, OutboundRegistry};

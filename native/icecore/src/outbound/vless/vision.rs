@@ -138,15 +138,12 @@ impl Vision {
                     self.read = match command {
                         Command::Continue => ReadState::Header([0; 5], 0),
                         Command::End => {
-                            self.io.stream.get_mut().0.disable_record_boundaries();
+                            self.io.stream.io_mut().disable_record_boundaries();
                             ReadState::Tls
                         }
                         Command::Direct => {
-                            use io::Read as _;
-                            let (io, tls) = self.io.stream.get_mut();
                             if self.hello.status != HelloStatus::Tls13
-                                || !io.at_record_boundary()
-                                || !matches!(tls.reader().read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                                || !self.io.stream.is_clean_direct_boundary()
                             {
                                 return Poll::Ready(Err(invalid(
                                     "invalid Vision direct transition",
@@ -160,7 +157,7 @@ impl Vision {
                     let start = output.filled().len();
                     if matches!(self.read, ReadState::Direct) {
                         ready!(
-                            Pin::new(&mut self.io.stream.get_mut().0.stream).poll_read(cx, output)
+                            Pin::new(&mut self.io.stream.io_mut().stream).poll_read(cx, output)
                         )?;
                     } else {
                         ready!(Pin::new(&mut self.io).poll_read(cx, output))?;
@@ -276,7 +273,7 @@ impl AsyncWrite for Vision {
         match this.command {
             Command::End => return Pin::new(&mut this.io).poll_write(cx, input),
             Command::Direct => {
-                return Pin::new(&mut this.io.stream.get_mut().0.stream).poll_write(cx, input)
+                return Pin::new(&mut this.io.stream.io_mut().stream).poll_write(cx, input)
             }
             Command::Continue => {}
         }
@@ -305,7 +302,7 @@ impl AsyncWrite for Vision {
         }
         ready!(this.drain(cx))?;
         if this.direct_write {
-            Pin::new(&mut this.io.stream.get_mut().0.stream).poll_flush(cx)
+            Pin::new(&mut this.io.stream.io_mut().stream).poll_flush(cx)
         } else {
             Pin::new(&mut this.io).poll_flush(cx)
         }
@@ -318,7 +315,7 @@ impl AsyncWrite for Vision {
         }
         ready!(this.drain(cx))?;
         if this.direct_write {
-            Pin::new(&mut this.io.stream.get_mut().0.stream).poll_shutdown(cx)
+            Pin::new(&mut this.io.stream.io_mut().stream).poll_shutdown(cx)
         } else {
             Pin::new(&mut this.io).poll_shutdown(cx)
         }

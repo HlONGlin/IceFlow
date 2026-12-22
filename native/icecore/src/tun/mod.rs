@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{CoreError, Result};
 #[cfg(feature = "tun")]
 use crate::{
-    config::TunConfig, dns::DnsResolver, inbound::Route, telemetry::Telemetry, types::SessionMeta,
+    config::TunConfig, dns::DnsResolver, inbound::RouteFuture, telemetry::Telemetry,
+    types::SessionMeta,
 };
 
 #[cfg(feature = "tun")]
@@ -167,7 +168,8 @@ impl InMemoryTunPeer {
 }
 
 #[cfg(feature = "tun")]
-type RouteHandler = Arc<dyn Fn(&mut SessionMeta, Option<&str>) -> Route + Send + Sync>;
+pub(crate) type RouteHandler =
+    Arc<dyn Fn(SessionMeta, Option<String>) -> RouteFuture + Send + Sync>;
 
 #[cfg(feature = "tun")]
 pub(crate) struct TunServices {
@@ -191,13 +193,11 @@ impl TunHandle {
         services: TunServices,
     ) -> Result<Self> {
         if !config.enabled {
-            return Err(CoreError::InvalidConfig(
-                "cannot start a disabled TUN device".into(),
-            ));
+            return Err(CoreError::Tun("cannot start a disabled TUN device".into()));
         }
         #[cfg(windows)]
         {
-            let device = Box::new(wintun::WintunDevice::open(config).await?);
+            let device = Box::new(wintun::WintunDevice::open(config, &services.telemetry).await?);
             Self::start_with_device(config, device, parent_stop, services).await
         }
         #[cfg(not(windows))]
@@ -217,45 +217,51 @@ impl TunHandle {
         services: TunServices,
     ) -> Result<Self> {
         if !config.enabled {
-            return Err(CoreError::InvalidConfig(
-                "cannot start a disabled TUN device".into(),
-            ));
+            return Err(CoreError::Tun("cannot start a disabled TUN device".into()));
         }
         let stop = parent_stop.child_token();
         let task_stop = stop.clone();
         let mtu = config.mtu.map(usize::from).unwrap_or_else(|| device.mtu());
-        let address = stack::parse_ipv4_config(config.ipv4.as_deref())?;
+        let address = stack::parse_ipv4_config(config.ipv4.as_deref())
+            .map_err(|error| CoreError::Tun(error.to_string()))?;
         let ipv6 = config
             .ipv6_enabled
             .then(|| stack::parse_ipv6_config(config.ipv6.as_deref()))
-            .transpose()?;
+            .transpose()
+            .map_err(|error| CoreError::Tun(error.to_string()))?;
         let tcp_buffer_size = config.tcp_buffer_size.unwrap_or(512 * 1024);
         if !(1..=4 * 1024 * 1024).contains(&tcp_buffer_size) {
-            return Err(CoreError::InvalidConfig(format!(
+            return Err(CoreError::Tun(format!(
                 "invalid TUN TCP buffer size {tcp_buffer_size}"
             )));
         }
         let dns_hijack = config.dns_hijack;
         if !(1280..=device.mtu().min(65_535)).contains(&mtu) {
-            return Err(CoreError::InvalidConfig(format!("invalid TUN MTU {mtu}")));
+            return Err(CoreError::Tun(format!("invalid TUN MTU {mtu}")));
         }
+        let stack = std::panic::catch_unwind(|| stack::prepare(mtu, address, ipv6))
+            .map_err(|_| CoreError::Tun("TUN stack initialization panicked".into()))??;
         services.telemetry.log(
             "info",
             format_args!("[TUN] started with MTU {mtu}, DNS interception: {dns_hijack}"),
         );
+        // Also signal termination on panic, abort or runtime teardown before first poll.
+        let guard = stop.clone().drop_guard();
         let task = tokio::spawn(async move {
+            use futures_util::FutureExt;
+            let _guard = guard;
             let telemetry = services.telemetry.clone();
-            let result = stack::run(
+            let result = std::panic::AssertUnwindSafe(stack::run(
                 device,
-                mtu,
-                address,
-                ipv6,
+                stack,
                 tcp_buffer_size,
                 dns_hijack,
                 task_stop,
                 services,
-            )
-            .await;
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(CoreError::Protocol("TUN packet pump panicked".into())));
             match &result {
                 Ok(()) => telemetry.log("info", format_args!("[TUN] stopped")),
                 Err(error) => telemetry.log(
@@ -274,6 +280,10 @@ impl TunHandle {
         })
     }
 
+    pub(crate) fn status_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     pub fn is_running(&self) -> bool {
         !self.stop.is_cancelled() && self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
@@ -281,7 +291,12 @@ impl TunHandle {
     pub async fn stop(&mut self) {
         self.stop.cancel();
         if let Some(task) = self.task.take() {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("[TUN] task join failed: {error}\n"),
+                );
+            }
         }
     }
 }

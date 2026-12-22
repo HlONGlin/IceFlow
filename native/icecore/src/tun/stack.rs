@@ -173,6 +173,7 @@ enum FlowEvent {
         upload: mpsc::Sender<Vec<u8>>,
         download: mpsc::Receiver<Vec<u8>>,
         bridge_closed: oneshot::Sender<()>,
+        cancellation: CancellationToken,
     },
     Failed {
         socket: SocketHandle,
@@ -263,49 +264,67 @@ impl TcpBufferBudget {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run(
-    device: Box<dyn TunPacketDevice>,
+pub(super) struct PreparedStack {
+    interface: Interface,
+    stack_device: PacketQueueDevice,
+    ipv6_enabled: bool,
+}
+
+/// Finish the fallible address and route setup before publishing a live TUN.
+pub(super) fn prepare(
     mtu: usize,
     address: (Ipv4Addr, u8),
     ipv6: Option<(Ipv6Addr, u8)>,
-    tcp_buffer_size: usize,
-    dns_hijack: bool,
-    stop: CancellationToken,
-    services: TunServices,
-) -> Result<()> {
-    let mut udp = UdpRelay::new(mtu, dns_hijack);
+) -> Result<PreparedStack> {
     let mut stack_device = PacketQueueDevice::new(mtu);
     let mut interface_config = InterfaceConfig::new(HardwareAddress::Ip);
     interface_config.random_seed = rand::random();
     let now = Instant::from_millis(0);
     let mut interface = Interface::new(interface_config, &mut stack_device, now);
     interface.set_any_ip(true);
+    let mut address_error = false;
     interface.update_ip_addrs(|addresses| {
-        addresses
+        address_error |= addresses
             .push(IpCidr::new(address.0.into(), address.1))
-            .expect("one IPv4 address fits in the interface address list");
+            .is_err();
         if let Some((address, prefix)) = ipv6 {
-            addresses
-                .push(IpCidr::new(address.into(), prefix))
-                .expect("one IPv6 address fits in the interface address list");
+            address_error |= addresses.push(IpCidr::new(address.into(), prefix)).is_err();
         }
     });
+    if address_error {
+        return Err(CoreError::Tun("TUN address capacity exceeded".into()));
+    }
     interface
         .routes_mut()
         .add_default_ipv4_route(address.0)
-        .map_err(|_| {
-            CoreError::InvalidConfig("could not configure the TUN default route".into())
-        })?;
+        .map_err(|_| CoreError::Tun("could not configure the TUN default route".into()))?;
     if let Some((address, _)) = ipv6 {
         interface
             .routes_mut()
             .add_default_ipv6_route(address)
-            .map_err(|_| {
-                CoreError::InvalidConfig("could not configure the TUN IPv6 route".into())
-            })?;
+            .map_err(|_| CoreError::Tun("could not configure the TUN IPv6 route".into()))?;
     }
+    Ok(PreparedStack {
+        interface,
+        stack_device,
+        ipv6_enabled: ipv6.is_some(),
+    })
+}
 
+pub(super) async fn run(
+    device: Box<dyn TunPacketDevice>,
+    stack: PreparedStack,
+    tcp_buffer_size: usize,
+    dns_hijack: bool,
+    stop: CancellationToken,
+    services: TunServices,
+) -> Result<()> {
+    let PreparedStack {
+        mut interface,
+        mut stack_device,
+        ipv6_enabled,
+    } = stack;
+    let mut udp = UdpRelay::new(stack_device.mtu, dns_hijack);
     let mut sockets = SocketSet::new(Vec::new());
     let buffer_budget = TcpBufferBudget::new(tcp_buffer_size);
     let mut pending = HashMap::new();
@@ -349,7 +368,7 @@ pub(super) async fn run(
             }
             Some(packet) = incoming.recv() => {
                 let ipv6_packet = packet.first().is_some_and(|byte| byte >> 4 == 6);
-                if ipv6.is_some() || !ipv6_packet {
+                if ipv6_enabled || !ipv6_packet {
                     if udp::is_udp(&packet) {
                         udp.handle(&packet, &services);
                     } else {
@@ -568,30 +587,25 @@ fn accept_listeners(
         .collect::<Vec<_>>();
 
     for (handle, endpoints) in accepted {
-        let buffers = pending
-            .remove(&handle)
-            .expect("listener is pending")
-            .buffers;
+        let Some(listener) = pending.remove(&handle) else {
+            continue;
+        };
+        let buffers = listener.buffers;
         let Some((source, target, domain)) = endpoints else {
             sockets.remove(handle);
             continue;
         };
 
-        let mut meta = SessionMeta {
+        let meta = SessionMeta {
             id: uuid::Uuid::new_v4().to_string(),
             network: Network::Tcp,
             inbound: InboundKind::Mixed,
             source: socket_address(source),
             target,
         };
-        let (decision, outbound) = (services.route)(&mut meta, domain.as_deref());
-        services
-            .telemetry
-            .log_route(&meta, &decision, domain.as_deref());
-        let outbound_name = decision.target.clone();
         let telemetry = services.telemetry.clone();
-        let connection = telemetry.register(&meta, decision);
-        let cancellation = connection.cancellation().clone();
+        let route = services.route.clone();
+        let task_stop = stop.child_token();
         flows.insert(
             handle,
             TcpFlow {
@@ -599,14 +613,22 @@ fn accept_listeners(
                 upload: None,
                 download: None,
                 pending_download: None,
-                cancellation: cancellation.clone(),
+                cancellation: task_stop.clone(),
                 bridge_closed: None,
             },
         );
         let events = events.clone();
         let wake = wake.clone();
-        let task_stop = stop.child_token();
         let task = tokio::spawn(async move {
+            let (meta, (decision, outbound, context)) = tokio::select! {
+                biased;
+                _ = task_stop.cancelled() => return,
+                routed = (route)(meta, domain.clone()) => routed,
+            };
+            telemetry.log_route(&meta, &decision, domain.as_deref());
+            let outbound_name = decision.target.clone();
+            let connection = telemetry.register_routed(&meta, decision, context);
+            let cancellation = connection.cancellation().clone();
             let result = dial_outbound(outbound, &meta.target, &cancellation, &task_stop).await;
             let stream = match result {
                 Ok(stream) => stream,
@@ -633,6 +655,7 @@ fn accept_listeners(
                     upload: upload_tx,
                     download: download_rx,
                     bridge_closed: bridge_closed_tx,
+                    cancellation: cancellation.clone(),
                 })
                 .await
                 .is_err()
@@ -747,14 +770,20 @@ fn apply_flow_event(event: FlowEvent, flows: &mut HashMap<SocketHandle, TcpFlow>
             upload,
             download,
             bridge_closed,
+            cancellation,
         } => {
             if let Some(flow) = flows
                 .get_mut(&socket)
                 .filter(|flow| Arc::ptr_eq(&flow.buffers, &buffers))
             {
-                flow.upload = Some(upload);
-                flow.download = Some(download);
-                flow.bridge_closed = Some(bridge_closed);
+                if flow.cancellation.is_cancelled() {
+                    cancellation.cancel();
+                } else {
+                    flow.cancellation = cancellation;
+                    flow.upload = Some(upload);
+                    flow.download = Some(download);
+                    flow.bridge_closed = Some(bridge_closed);
+                }
             }
         }
         FlowEvent::Failed { socket, buffers } => {
@@ -833,7 +862,9 @@ fn drive_flows(
                 if !socket.can_send() {
                     break;
                 }
-                let (bytes, offset) = flow.pending_download.as_mut().expect("download is queued");
+                let Some((bytes, offset)) = flow.pending_download.as_mut() else {
+                    break;
+                };
                 match socket.send_slice(&bytes[*offset..]) {
                     Ok(written) => {
                         *offset += written;

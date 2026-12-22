@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use chacha20poly1305::XChaCha20Poly1305;
 use rand::Rng;
 use tokio::{
     io::{self as tokio_io, AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -20,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    append_suffix, open, patterned_nonce, seal, Metadata, ACK, ACK_REPLY, CLOSE, CLOSE_REPLY,
-    HEADER, NONCE, OPEN, OPEN_REPLY, RECEIVE, SEND, TAG, TUNNEL_IDLE_TTL,
+    append_suffix, open, patterned_nonce, seal, Metadata, MieruCipher, ACK, ACK_REPLY, CLOSE,
+    CLOSE_REPLY, HEADER, NONCE, OPEN, OPEN_REPLY, RECEIVE, SEND, TAG, TUNNEL_IDLE_TTL,
 };
 use crate::outbound::udp::Relay;
 
@@ -42,7 +41,7 @@ struct Routes {
 
 pub(super) struct Tunnel {
     relay: Arc<Relay>,
-    cipher: XChaCha20Poly1305,
+    cipher: MieruCipher,
     username: String,
     capacity: usize,
     routes: Mutex<Routes>,
@@ -55,7 +54,7 @@ pub(super) struct Tunnel {
 impl Tunnel {
     pub(super) fn new(
         relay: Relay,
-        cipher: XChaCha20Poly1305,
+        cipher: MieruCipher,
         username: String,
         capacity: usize,
         pattern: Arc<super::pattern::Pattern>,
@@ -446,7 +445,7 @@ impl Drop for PacketSession {
     }
 }
 
-fn decode(cipher: &XChaCha20Poly1305, wire: &mut [u8]) -> Option<(Metadata, Vec<u8>)> {
+fn decode(cipher: &MieruCipher, wire: &mut [u8]) -> Option<(Metadata, Vec<u8>)> {
     let (header, body) = wire.split_at_mut_checked(NONCE + HEADER + TAG)?;
     let (nonce, header) = header.split_at_mut(NONCE);
     let nonce = (&*nonce).try_into().ok()?;
@@ -476,7 +475,7 @@ mod tests {
 
     async fn receive(
         socket: &UdpSocket,
-        cipher: &XChaCha20Poly1305,
+        cipher: &MieruCipher,
     ) -> (Metadata, Vec<u8>, std::net::SocketAddr) {
         let mut wire = [0; 2048];
         let (len, peer) = socket.recv_from(&mut wire).await.unwrap();
@@ -486,7 +485,7 @@ mod tests {
 
     async fn respond(
         socket: &UdpSocket,
-        cipher: &XChaCha20Poly1305,
+        cipher: &MieruCipher,
         peer: std::net::SocketAddr,
         meta: Metadata,
         data: &[u8],

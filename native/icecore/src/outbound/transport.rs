@@ -195,7 +195,7 @@ impl Transport {
             return Ok((endpoint.connect().await?, false));
         };
         let secured = tls.dial(endpoint, false).await?;
-        let alpn = secured.get_ref().1.alpn_protocol();
+        let alpn = secured.alpn_protocol();
         let use_h2 = alpn == Some(b"h2");
         match &self.kind {
             TransportKind::Grpc { .. } | TransportKind::H2(_) if !use_h2 => {

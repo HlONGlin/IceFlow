@@ -72,41 +72,15 @@ class RemoteRoutingRuleSetRepository(private val context: Context) {
 
     private fun cache(id: String) = File(directory, id + ".txt")
 
-    private fun download(source: String): ByteArray {
-        var url = URL(source)
-        repeat(6) { redirect ->
-            require(url.protocol.equals("https", true) && !url.host.isNullOrBlank() && URI(url.toString()).userInfo == null) { "规则集下载只允许 HTTPS / Rule set downloads require HTTPS" }
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 15000
-                readTimeout = 30000
-            }
-            try {
-                val code = connection.responseCode
-                if (code in 300..399) {
-                    check(redirect < 5) { "规则集重定向次数过多 / Too many rule set redirects" }
-                    url = URL(url, connection.getHeaderField("Location") ?: error("规则集重定向缺少地址 / Redirect response has no location"))
-                    return@repeat
-                }
-                check(code in 200..299) { "规则集下载失败 / Rule set download failed: HTTP $code" }
-                return connection.inputStream.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buffer = ByteArray(16384)
-                    var size = 0
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        size += read
-                        check(size <= RemoteRoutingRuleSetParser.MAX_BYTES) { "规则集内容不能超过 4 MiB / Rule set content must not exceed 4 MiB" }
-                        out.write(buffer, 0, read)
-                    }
-                    out.toByteArray()
-                }
-            } finally {
-                connection.disconnect()
-            }
-        }
-        error("规则集重定向次数过多 / Too many rule set redirects")
+    private fun download(source: String, useProxy: Boolean = true): ByteArray {
+        val proxy = if (useProxy) com.iceflow.service.AppHttpClient.activeProxyOrNull() else null
+        return com.iceflow.service.AppHttpClient.get(
+            url = source,
+            maxBytes = RemoteRoutingRuleSetParser.MAX_BYTES,
+            proxy = proxy,
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 30_000,
+        ).body
     }
 
     private companion object {

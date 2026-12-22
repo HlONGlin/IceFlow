@@ -95,10 +95,14 @@ async fn smoltcp_client_tcp_session_is_transparently_proxied() {
         let router = Arc::new(Router::new(RoutingMode::Global, "MOCK".into(), &[]).unwrap());
         let resolver: Arc<dyn OutboundResolver> =
             Arc::new(MockResolver(Arc::new(MockOutbound(None))));
-        let route: RouteHandler = Arc::new(move |meta: &mut SessionMeta, _| {
-            let decision = router.route(meta);
-            let outbound = resolver.resolve(&decision.target);
-            (decision, outbound)
+        let route: RouteHandler = Arc::new(move |meta: SessionMeta, _| {
+            let router = router.clone();
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                let decision = router.route(&meta);
+                let outbound = resolver.resolve(&decision.target);
+                (meta, (decision, outbound, Default::default()))
+            })
         });
         let stop = CancellationToken::new();
         let mut tun = TunHandle::start_with_device(
@@ -312,7 +316,11 @@ async fn full_upload_queue_leaves_tcp_open_and_delivers_all_bytes_after_recovery
             &stop,
             TunServices {
                 telemetry: telemetry.clone(),
-                route: Arc::new(move |meta, _| (router.route(meta), Some(outbound.clone()))),
+                route: Arc::new(move |meta, _| {
+                    let decision = router.route(&meta);
+                    let outbound = outbound.clone();
+                    Box::pin(async move { (meta, (decision, Some(outbound), Default::default())) })
+                }),
                 should_sniff: Arc::new(|_| false),
                 dns: Arc::new(|| Arc::new(crate::dns::DnsResolver::default())),
             },
@@ -365,9 +373,7 @@ async fn idle_stack_waits_for_a_device_event_or_stop() {
     let stop = CancellationToken::new();
     let stack = super::run(
         Box::new(device),
-        1500,
-        (Ipv4Addr::new(10, 255, 255, 1), 30),
-        None,
+        super::prepare(1500, (Ipv4Addr::new(10, 255, 255, 1), 30), None).unwrap(),
         512 * 1024,
         false,
         stop.clone(),

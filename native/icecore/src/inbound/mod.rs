@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::InboundAuth,
+    config::InboundConfig,
     error::{CoreError, Result},
     router::RouteDecision,
     telemetry::{error_kind, CountingStream, Telemetry},
@@ -37,7 +37,12 @@ mod socks5;
 use pool::Buffered;
 
 type Client = io::Join<Buffered<OwnedReadHalf>, OwnedWriteHalf>;
-pub(crate) type Route = (RouteDecision, Option<Arc<dyn Outbound>>);
+pub(crate) type Route = (
+    RouteDecision,
+    Option<Arc<dyn Outbound>>,
+    crate::app_lock::Context,
+);
+pub(crate) type RouteFuture = Pin<Box<dyn Future<Output = (SessionMeta, Route)> + Send>>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
@@ -55,14 +60,15 @@ pub(crate) async fn serve(
     stream: TcpStream,
     source: SocketAddr,
     listener_kind: InboundKind,
-    auth: Option<&InboundAuth>,
+    config: &InboundConfig,
     telemetry: &Arc<Telemetry>,
     stop: &CancellationToken,
     routing: (
-        impl Fn(&mut SessionMeta, Option<&str>) -> Route,
+        impl Fn(SessionMeta, Option<String>) -> RouteFuture,
         impl Fn(&TargetAddr) -> bool,
     ),
 ) -> Result<()> {
+    let auth = config.auth.as_ref();
     let (route, should_sniff) = routing;
     stream.set_nodelay(true)?;
     let socket = SockRef::from(&stream);
@@ -97,7 +103,7 @@ pub(crate) async fn serve(
                 }
             }
             match kind {
-                InboundKind::Socks5 => socks5::handshake(&mut client, auth).await,
+                InboundKind::Socks5 => socks5::handshake(&mut client, auth, config.socks_udp).await,
                 InboundKind::Http => http::handshake(&mut client, auth).await,
                 InboundKind::Mixed => unreachable!(),
             }
@@ -134,7 +140,7 @@ pub(crate) async fn serve(
             })
             .await;
         }
-        let mut meta = SessionMeta {
+        let meta = SessionMeta {
             id: uuid::Uuid::new_v4().to_string(),
             network: Network::Tcp,
             inbound: kind,
@@ -157,13 +163,17 @@ pub(crate) async fn serve(
             }
             _ => None,
         };
-        let (decision, outbound) = route(&mut meta, domain.as_deref());
+        let (meta, (decision, outbound, context)) = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            routed = route(meta, domain.clone()) => routed,
+        };
         telemetry.log_route(&meta, &decision, domain.as_deref());
         let outbound_name = decision.target.clone();
         let connection = if socks4 {
-            telemetry.register_inbound(&meta, decision, "SOCKS4")
+            telemetry.register_inbound(&meta, decision, "SOCKS4", context)
         } else {
-            telemetry.register(&meta, decision)
+            telemetry.register_routed(&meta, decision, context)
         };
         let next = tokio::select! {
             biased;

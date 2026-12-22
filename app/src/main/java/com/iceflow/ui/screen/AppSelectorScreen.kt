@@ -13,6 +13,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import com.iceflow.ui.component.IceTopBar
+import com.iceflow.ui.component.IceEmptyState
+import com.iceflow.i18n.LocalLanguage
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -70,7 +74,6 @@ fun AppSelectorScreen(
     var showSystemApps by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(AppFilter.ALL) }
     val title = if (proxyMode) T("apps.proxyTitle") else T("apps.bypassTitle")
-    val backLabel = T("common.back")
     val doneLabel = T("common.done")
     val searchHint = T("apps.searchHint")
     val clearLabel = T("apps.clear")
@@ -148,12 +151,7 @@ fun AppSelectorScreen(
             }
         },
         topBar = {
-            Row(
-                Modifier.fillMaxWidth().height(64.dp).background(MaterialTheme.colorScheme.background).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, backLabel, tint = MaterialTheme.colorScheme.primary) }
-                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            IceTopBar(title, onDismiss) {
                 Box {
                     IconButton(onClick = { menuExpanded = true }) {
                         Icon(Icons.Default.MoreVert, actionsLabel, tint = MaterialTheme.colorScheme.primary)
@@ -294,18 +292,23 @@ fun AppSelectorScreen(
                 ) {
                     if (filteredApps.isEmpty()) {
                         item {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(32.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    notFoundLabel,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            val searching = searchQuery.isNotEmpty()
+                            val action = when (LocalLanguage.current.tag) {
+                                "en" -> if (searching) "Clear search" else "Show all apps"
+                                "zh-TW" -> if (searching) "清除搜尋" else "顯示所有應用"
+                                else -> if (searching) "清除搜索" else "显示全部应用"
                             }
+                            IceEmptyState(
+                                icon = if (searching) Icons.Default.Search else Icons.Default.Apps,
+                                title = notFoundLabel,
+                                actionLabel = action.takeIf { searching || filter != AppFilter.ALL || !showSystemApps },
+                                onAction = {
+                                    if (searching) searchQuery = "" else {
+                                        filter = AppFilter.ALL
+                                        showSystemApps = true
+                                    }
+                                },
+                            )
                         }
                     } else {
                         items(filteredApps, key = { it.packageName }) { app ->
@@ -346,7 +349,12 @@ private fun AppItem(app: AppInfo, isSelected: Boolean, onClick: () -> Unit) {
                     contentDescription = null,
                     modifier = Modifier.size(48.dp)
                 )
-            } ?: Surface(Modifier.size(48.dp), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceVariant) { }
+            } ?: Surface(Modifier.size(48.dp), shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Apps, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
 
             Spacer(Modifier.width(12.dp))
 

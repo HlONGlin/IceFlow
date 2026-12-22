@@ -11,8 +11,11 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.border
@@ -113,6 +116,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.iceflow.ui.component.IceEmptyState
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -215,8 +221,13 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
     var groupSettingsOpen by remember { mutableStateOf(false) }
     var settingsDetailOpen by remember { mutableStateOf(false) }
     var logsOpen by rememberSaveable { mutableStateOf(false) }
+    var inspectorOpen by rememberSaveable { mutableStateOf(false) }
+    var appLockOpen by rememberSaveable { mutableStateOf(false) }
     var backupOpen by rememberSaveable { mutableStateOf(false) }
     var appsOpen by rememberSaveable { mutableStateOf(false) }
+    val liveConnections by vm.liveConnections.collectAsStateWithLifecycle()
+    val appLockDiagnostics by vm.appLockDiagnostics.collectAsStateWithLifecycle()
+    val liveLogs by vm.liveLogs.collectAsStateWithLifecycle()
     var shareNodeId by remember { mutableStateOf<String?>(null) }
     val nodeToShare = remember(shareNodeId) { store.servers.firstOrNull { it.id == shareNodeId } }
     var nodeEditorOpen by rememberSaveable { mutableStateOf(false) }
@@ -260,7 +271,16 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             AnimatedContent(
-                targetState = when { nodeEditorOpen -> "node"; manualAddOpen -> "composition"; backupOpen -> "backup"; logsOpen -> "logs"; appsOpen -> "apps"; else -> "main" },
+                targetState = when {
+                    nodeEditorOpen -> "node"
+                    manualAddOpen -> "composition"
+                    backupOpen -> "backup"
+                    inspectorOpen -> "inspector"
+                    appLockOpen -> "applock"
+                    logsOpen -> "logs"
+                    appsOpen -> "apps"
+                    else -> "main"
+                },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 transitionSpec = {
                     val direction = if (targetState == "main") -1 else 1
@@ -290,6 +310,31 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
                 ManualAddScreen(initial, store.servers, com.iceflow.core.CoreVariantBridge.variantName, { manualAddOpen = false }, vm::saveServer)
             } else if (screen == "backup") {
                 BackupPage(vm::exportBackup, vm::restoreBackup, { backupOpen = false })
+            } else if (screen == "inspector") {
+                InspectorPage(
+                    vpnState = state,
+                    traffic = trafficState.value,
+                    store = store,
+                    connections = liveConnections,
+                    logs = liveLogs,
+                    onVisibleChange = vm::setInspectorVisible,
+                    onCloseConnection = vm::closeConnection,
+                    onCloseAllConnections = vm::closeAllConnections,
+                    onQuickLockApp = vm::quickLockApp,
+                    onClearLogs = vm::clearLiveLogs,
+                    onBack = { inspectorOpen = false },
+                )
+            } else if (screen == "applock") {
+                LaunchedEffect(Unit) { vm.refreshAppLockDiagnostics() }
+                AppLockPage(
+                    appLock = settings.appLock,
+                    store = store,
+                    diagnostics = appLockDiagnostics,
+                    sharedPackagesFor = vm::sharedPackagesFor,
+                    onUpdateAppLock = vm::updateAppLock,
+                    onBack = { appLockOpen = false },
+                    vpnConnected = state is VpnState.Connected,
+                )
             } else if (screen == "logs") {
                 RuntimeLogPage(
                     readLogs = vm::readLogs,
@@ -337,58 +382,119 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
                             coreDisplayName = vm.coreDisplayName,
                             onUpdate = vm::updateSettings,
                             onOpenLogs = { vm.cleanOldLogs(); logsOpen = true },
+                            onOpenInspector = { inspectorOpen = true },
+                            onOpenAppLock = { appLockOpen = true },
                             onOpenBackup = { backupOpen = true },
                             onOpenAppSelector = { appsOpen = true },
                             onCheckUpdate = { vm.checkForUpdate(manual = true) },
                             onDetailOpenChange = { settingsDetailOpen = it },
                         )
-                        Tab.ROUTES -> RoutingPage(settings, store, vm::updateSettings, vm.routingResources, vm.routingRuleSets, { groupSettingsOpen = it })
+                        Tab.ROUTES -> RoutingPage(
+                            settings = settings,
+                            store = store,
+                            update = vm::updateSettings,
+                            resources = vm.routingResources,
+                            ruleSets = vm.routingRuleSets,
+                            editing = { groupSettingsOpen = it },
+                            onSelectProfile = vm::selectRoutingProfile,
+                            onCreateProfile = vm::createRoutingProfile,
+                            onDeleteProfile = vm::deleteRoutingProfile,
+                        )
                     }
                 }
             }
             }
             }
             }
-            if (!groupSettingsOpen && !settingsDetailOpen && !logsOpen && !backupOpen && !nodeEditorOpen && !manualAddOpen && !appsOpen) Row(
-                Modifier.fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .navigationBarsPadding()
-                    .padding(top = 8.dp, bottom = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+            if (!groupSettingsOpen && !settingsDetailOpen && !logsOpen && !inspectorOpen && !appLockOpen && !backupOpen && !nodeEditorOpen && !manualAddOpen && !appsOpen) Column(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
             ) {
-                Tab.entries.forEachIndexed { index, item ->
-                    val moduleInteraction = remember { MutableInteractionSource() }
-                    Column(
-                        Modifier.weight(1f)
-                            .clickable(
-                                interactionSource = moduleInteraction,
-                                indication = null,
-                                onClick = { tab = index },
-                            )
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                BoxWithConstraints(
+                    Modifier.fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 8.dp),
+                ) {
+                    val slotWidth = maxWidth / Tab.entries.size
+                    val pillWidth = 56.dp
+                    val pillHeight = 30.dp
+                    val indicatorOffset by animateDpAsState(
+                        targetValue = slotWidth * tab + (slotWidth - pillWidth) / 2,
+                        animationSpec = spring(
+                            dampingRatio = 0.82f,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                        label = "navPillSlide",
+                    )
+                    // 单个流畅滑行的主题色软胶囊指示器
+                    Box(
+                        Modifier
+                            .offset(x = indicatorOffset, y = 4.dp)
+                            .size(width = pillWidth, height = pillHeight)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            item.icon,
-                            T(item.labelKey),
-                            tint = if (tab == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(23.dp)
-                        )
-                        Text(
-                            T(item.labelKey),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (tab == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
+                        Tab.entries.forEachIndexed { index, item ->
+                            val selected = tab == index
+                            val contentTint by animateColorAsState(
+                                targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                animationSpec = tween(220),
+                                label = "navTint",
+                            )
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (selected) 1.06f else 1f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.72f,
+                                    stiffness = Spring.StiffnessMedium,
+                                ),
+                                label = "navIconScale",
+                            )
+                            val navInteraction = remember { MutableInteractionSource() }
+                            Column(
+                                Modifier.weight(1f)
+                                    .clickable(
+                                        interactionSource = navInteraction,
+                                        indication = null,
+                                        onClick = { tab = index },
+                                    )
+                                    .padding(vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Box(
+                                    Modifier.height(pillHeight),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        item.icon,
+                                        T(item.labelKey),
+                                        tint = contentTint,
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .graphicsLayer(scaleX = iconScale, scaleY = iconScale),
+                                    )
+                                }
+                                Text(
+                                    T(item.labelKey),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = contentTint,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
         Box(Modifier.fillMaxSize()) {
-            if (bulkTest.testing || bulkTest.completed > 0) BulkTestOverlay(bulkTest, dismissBulkTest)
+            if (bulkTest.testing || bulkTest.completed > 0) BulkTestOverlay(bulkTest, dismissBulkTest, onCancel = vm::cancelSpeedtest)
             if (!bulkTest.testing && bulkTest.completed == 0 && nodeTest.serverId != null) Box(Modifier.align(Alignment.TopCenter).padding(top = 80.dp)) { NodeLatencyToast(nodeTest) }
         }
 
@@ -409,11 +515,18 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
             onRetry = { token -> vm.setUpdateToken(token); vm.checkForUpdate(manual = true) },
             onDontRemind = { vm.setAutoRemind(false) },
             onDownload = { info ->
-                val target = info.downloadUrl?.takeIf { it.isNotBlank() } ?: info.pageUrl
-                if (target.isNotBlank()) runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
-                }
-                vm.dismissUpdate()
+                vm.downloadAndInstallUpdate(
+                    info = info,
+                    onIntentReady = { installIntent ->
+                        runCatching { context.startActivity(installIntent) }
+                    },
+                    onFallbackBrowser = { fallbackInfo ->
+                        val target = fallbackInfo.downloadUrl?.takeIf { it.isNotBlank() } ?: fallbackInfo.pageUrl
+                        if (target.isNotBlank()) runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                        }
+                    },
+                )
             },
         )
 
@@ -434,13 +547,10 @@ fun IceFlowRoot(vm: MainViewModel, onToggleVpn: () -> Unit, openLogsRequested: B
 
 @Composable
 private fun EmptyStateMessage(text: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-        Text(
-            text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth().widthIn(max = 480.dp),
+    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        IceEmptyState(
+            icon = Icons.Filled.List,
+            title = text,
         )
     }
 }
@@ -745,8 +855,15 @@ private fun VpnErrorBanner(presentation: VpnErrorPresentation, onAction: () -> U
     }
     val traffic = trafficState.value
     val panelColor by animateColorAsState(if (connected) MaterialTheme.colorScheme.primary else if (busy) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surface, tween(420), label = "panelColor")
-    val textColor = if (connected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-    val secondaryColor = if (connected) MaterialTheme.colorScheme.onPrimary.copy(alpha = .78f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val useDarkInkOnAccent = panelColor.luminance() > 0.52f
+    val textColor = when {
+        connected || busy -> if (useDarkInkOnAccent) Color(0xFF1C1C1E) else Color.White
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val secondaryColor = when {
+        connected || busy -> textColor.copy(alpha = 0.82f)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
     Row(modifier.fillMaxWidth().padding(top = 8.dp).shadow(8.dp).background(panelColor)
         .clickable(enabled = connected && !connectionTest.testing, onClick = {
             android.util.Log.i("ConnectionPanel", "点击测速: connected=$connected, testing=${connectionTest.testing}")
@@ -884,7 +1001,8 @@ private fun VpnErrorBanner(presentation: VpnErrorPresentation, onAction: () -> U
         }, { deletingId = editingId })
     } else {
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+            Row(Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(T("tab.groups"), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
                 IconButton(onClick = refresh, enabled = !refreshing) {
                     if (refreshing) CircularProgressIndicator(Modifier.size(22.dp), color = MaterialTheme.colorScheme.primary, strokeWidth = 2.dp)
                     else Icon(Icons.Filled.Refresh, T("sub.refreshAll"), tint = MaterialTheme.colorScheme.primary)
@@ -1500,11 +1618,12 @@ private fun DeepLinkDialog(prompt: DeepLinkPrompt?, onConfirm: () -> Unit, onDis
     var dontRemind by remember(state) { mutableStateOf(false) }
     var token by remember(state) { mutableStateOf("") }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (state !is UpdateState.Downloading) onDismiss() },
         title = {
             Text(when (state) {
                 UpdateState.Checking -> T("update.title")
                 is UpdateState.Available -> String.format(T("update.available"), state.info.version)
+                is UpdateState.Downloading -> "正在下载并校验 ${state.info.version}"
                 is UpdateState.UpToDate -> T("update.upToDate")
                 is UpdateState.Failed -> T("update.failed")
                 else -> ""
@@ -1516,14 +1635,18 @@ private fun DeepLinkDialog(prompt: DeepLinkPrompt?, onConfirm: () -> Unit, onDis
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     Text(T("update.checkingText"), style = MaterialTheme.typography.bodySmall)
                 }
+                is UpdateState.Downloading -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    Text("正在安全下载 APK 并校验 SHA-256 与签名，完成后将唤起系统安装器…", style = MaterialTheme.typography.bodySmall)
+                }
                 is UpdateState.Available -> Column {
-                    Text(
-                        state.info.notes.ifBlank { T("update.notesFallback") },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Box(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                        Text(
+                            state.info.notes.ifBlank { T("update.notesFallback") },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Spacer(Modifier.height(6.dp))
                     Row(Modifier.fillMaxWidth().clickable { dontRemind = !dontRemind }, verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(dontRemind, { dontRemind = it })
@@ -1534,7 +1657,14 @@ private fun DeepLinkDialog(prompt: DeepLinkPrompt?, onConfirm: () -> Unit, onDis
                 is UpdateState.Failed -> Column {
                     Text(state.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(12.dp))
-                    OutlinedTextField(token, { token = it }, label = { Text(T("update.token")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { token = it },
+                        label = { Text(T("update.token")) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 else -> {}
             }
@@ -1543,7 +1673,7 @@ private fun DeepLinkDialog(prompt: DeepLinkPrompt?, onConfirm: () -> Unit, onDis
             when (state) {
                 is UpdateState.Available -> TextButton(onClick = { if (dontRemind) onDontRemind(); onDownload(state.info) }) { Text(T("update.download"), color = MaterialTheme.colorScheme.primary) }
                 is UpdateState.Failed -> TextButton(onClick = { onRetry(token) }) { Text(T("common.retry"), color = MaterialTheme.colorScheme.primary) }
-                UpdateState.Checking -> {}
+                UpdateState.Checking, is UpdateState.Downloading -> {}
                 else -> TextButton(onClick = onDismiss) { Text(T("common.ok"), color = MaterialTheme.colorScheme.primary) }
             }
         },

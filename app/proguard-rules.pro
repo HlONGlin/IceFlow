@@ -1,11 +1,12 @@
-# gomobile 生成的 mihomo / xray 绑定
+# gomobile 生成的 mihomo 绑定
 -keep class libmihomo.** { *; }
--keep class libxray.** { *; }
 -keep class go.** { *; }
 
-# Rust JNI 入口
+# Rust JNI 入口与反向回调
 -keep class com.iceflow.core.IceCoreBridge { *; }
--keep class com.iceflow.core.RustBridge { *; }
+-keep class com.iceflow.service.AndroidUidResolver {
+    public java.lang.String resolveOwner(boolean, java.lang.String, int, java.lang.String, int);
+}
 -keepclasseswithmembernames class * {
     native <methods>;
 }

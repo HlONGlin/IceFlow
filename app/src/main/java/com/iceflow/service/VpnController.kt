@@ -207,4 +207,39 @@ object VpnController {
         runCatching { context.startService(intent) }
             .onFailure { Log.w("VpnController", "switch failed: $it") }
     }
+
+    /** 检查当前 VPN 是否处于已连接状态。 */
+    val isConnected: Boolean
+        get() = state.value is VpnState.Connected
+
+    /** 活跃连接快照（JSON），仅在内核支持实时连接观测时返回有效数据。 */
+    fun connectionsSnapshotJson(): String? =
+        if (!isConnected || !com.iceflow.core.CoreVariantBridge.supportsLiveConnections) null
+        else runCatching { com.iceflow.core.CoreVariantBridge.connectionsSnapshotJson() }.getOrNull()
+
+    /** 断开单条活跃连接。 */
+    fun closeConnection(id: String): Boolean =
+        isConnected && com.iceflow.core.CoreVariantBridge.supportsLiveConnections &&
+            runCatching { com.iceflow.core.CoreVariantBridge.closeConnection(id) }.getOrDefault(false)
+
+    /** 按条件批量关闭活跃连接（kind: all | host | outbound | process）。 */
+    fun closeConnectionsJson(filterKind: String = "all", filterValue: String = ""): String? =
+        if (!isConnected || !com.iceflow.core.CoreVariantBridge.supportsLiveConnections) null
+        else runCatching { com.iceflow.core.CoreVariantBridge.closeConnections(filterKind, filterValue) }.getOrNull()
+
+    /** 读取应用锁运行态诊断 JSON（匹配/未归属/阻断统计）。 */
+    fun appLockDiagnosticsJson(): String? =
+        if (!isConnected || !com.iceflow.core.CoreVariantBridge.supportsAppLock) null
+        else runCatching { com.iceflow.core.CoreVariantBridge.appLockDiagnosticsJson() }.getOrNull()
+
+    /**
+     * 热更新应用锁规则 JSON（当捕获范围未扩大时直接原地生效，不重建 Android TUN）。
+     * 若返回 failure 或捕获范围变更，调用方应触发 [switch] 进行重建。
+     */
+    fun updateAppLocksJson(configJson: String): Result<String> =
+        if (!isConnected || !com.iceflow.core.CoreVariantBridge.supportsAppLock) {
+            Result.failure(IllegalStateException("VPN 未连接或当前内核不支持热更新应用锁"))
+        } else {
+            runCatching { com.iceflow.core.CoreVariantBridge.updateAppLocksJson(configJson) }
+        }
 }

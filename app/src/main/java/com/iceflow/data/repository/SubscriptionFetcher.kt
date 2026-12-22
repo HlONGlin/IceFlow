@@ -1,59 +1,37 @@
 package com.iceflow.data.repository
 
 import com.iceflow.BuildConfig
+import com.iceflow.data.HttpsDownload
+import com.iceflow.data.model.Subscription
 import com.iceflow.data.model.SubscriptionUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.ByteArrayOutputStream
 
-data class SubscriptionDownload(val body: String, val userInfo: String?, val downloadedBytes: Long)
+internal fun trafficHeader(value: String?, key: String): Long = value.orEmpty().split(';')
+    .firstOrNull { it.substringBefore('=').trim().equals(key, true) }
+    ?.substringAfter('=')?.trim()?.toLongOrNull()?.coerceAtLeast(0) ?: 0
+
+data class SubscriptionDownload(val body: String, val userInfo: String?, val downloadedBytes: Long) {
+    val totalBytes get() = trafficHeader(userInfo, "total")
+    val expireAt get() = trafficHeader(userInfo, "expire")
+}
 
 object SubscriptionFetcher {
+    suspend fun fetch(subscription: Subscription, socksPort: Int? = null, socksUser: String = "", socksPass: String = "") =
+        fetch(subscription.url, subscription.userAgent, subscription.customHeaders, socksPort, socksUser, socksPass)
 
-    private const val MAX_BYTES = 4 * 1024 * 1024
-    private const val MAX_REDIRECTS = 5
-    suspend fun fetch(url: String): SubscriptionDownload = withContext(Dispatchers.IO) {
-        var current = requireHttpsUri(url.trim())
-        repeat(MAX_REDIRECTS + 1) { redirects ->
-            val conn = URL(current.toString()).openConnection() as HttpURLConnection
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 15_000
-            conn.setRequestProperty("User-Agent", "IceFlow/${BuildConfig.VERSION_NAME}")
-            try {
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    check(redirects < MAX_REDIRECTS) { "订阅重定向次数过多" }
-                    val location = conn.getHeaderField("Location")
-                    check(!location.isNullOrBlank()) { "订阅重定向缺少目标地址" }
-                    current = requireHttpsUri(current.resolve(location.trim()).toString())
-                } else {
-                    check(code in 200..299) { "HTTP $code" }
-                    val userInfo = conn.getHeaderField("subscription-userinfo")
-                    conn.inputStream.use { input ->
-                        val bytes = input.readNBytesCompat(MAX_BYTES + 1)
-                        check(bytes.size <= MAX_BYTES) { "订阅内容过大" }
-                        return@withContext SubscriptionDownload(String(bytes, Charsets.UTF_8), userInfo, bytes.size.toLong())
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-        }
-        error("订阅重定向次数过多")
+    suspend fun fetch(url: String, userAgent: String = "", customHeaders: Map<String, String> = emptyMap(),
+                      socksPort: Int? = null, socksUser: String = "", socksPass: String = "") = withContext(Dispatchers.IO) {
+        val headers = customHeaders.toMutableMap()
+        if (headers.keys.none { it.equals("User-Agent", true) })
+            headers["User-Agent"] = userAgent.ifBlank { "IceFlow/${BuildConfig.VERSION_NAME}" }
+        val body = ByteArrayOutputStream()
+        val response = HttpsDownload(socksPort, socksUser, socksPass).get(url.trim(), headers,
+            4L * 1024 * 1024, body, rejectCrossOrigin = customHeaders.isNotEmpty() || userAgent.isNotBlank())
+        check(response.status in 200..299) { "HTTP ${response.status}" }
+        SubscriptionDownload(body.toString("UTF-8"), response.headers["subscription-userinfo"], response.bytes)
     }
 
     internal fun requireHttpsUri(value: String) = SubscriptionUrl.requireHttpsUri(value)
-
-    private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        while (out.size() < limit) {
-            val n = read(buf, 0, minOf(buf.size, limit - out.size()))
-            if (n < 0) break
-            out.write(buf, 0, n)
-        }
-        return out.toByteArray()
-    }
 }

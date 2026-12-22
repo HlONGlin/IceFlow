@@ -19,7 +19,7 @@ import java.io.File
 
 /** 简单的手动依赖容器。 */
 class AppContainer(context: Context) {
-    val servers = ServerRepository(File(context.filesDir, "servers.json"))
+    val servers = ServerRepository(context)
     val settings = SettingsRepository(context)
     val updates = UpdatePreferences(context)
     val routingResources = com.iceflow.data.repository.RoutingResources(context)
@@ -37,10 +37,18 @@ class IceFlowApp : Application() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { container.routingResources.prepare() }
                 .onFailure { android.util.Log.e("IceFlowApp", "Failed to prepare routing assets", it) }
-            runCatching { container.settings.update { it.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(it.remoteRuleSets)) } }
+            runCatching {
+                container.settings.update {
+                    val effective = it.effectiveSettings()
+                    it.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(effective.remoteRuleSets))
+                }
+            }
         }
-        container.servers.store.value.subscriptions.forEach { SubscriptionScheduler.schedule(this, it) }
-        container.settings.settings.value.remoteRuleSets.forEach { RemoteRuleSetScheduler.schedule(this, it) }
+        container.servers.store.value.subscriptions
+            .filter { it.enabled }
+            .forEach { SubscriptionScheduler.schedule(this, it) }
+        container.settings.settings.value.effectiveSettings().remoteRuleSets
+            .forEach { RemoteRuleSetScheduler.schedule(this, it) }
         val channel = NotificationChannel(
             IceFlowVpnService.CHANNEL_ID,
             getString(R.string.notification_channel),

@@ -16,6 +16,8 @@ pub struct InboundConfig {
     pub listen: IpAddr,
     pub mixed_port: Option<u16>,
     pub socks_port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub socks_udp: bool,
     pub http_port: Option<u16>,
     pub auth: Option<InboundAuth>,
     #[serde(default)]
@@ -30,6 +32,7 @@ impl Default for InboundConfig {
             listen: std::net::Ipv4Addr::LOCALHOST.into(),
             mixed_port: None,
             socks_port: None,
+            socks_udp: true,
             http_port: None,
             auth: None,
             max_connections: None,
@@ -485,6 +488,10 @@ pub enum OutboundConfig {
         amnezia: Option<AmneziaWgConfig>,
         #[serde(default)]
         peers: Vec<WireGuardPeer>,
+        #[serde(default)]
+        remote_dns_resolve: bool,
+        #[serde(default)]
+        dns: Vec<String>,
         dialer_proxy: Option<String>,
     },
     ShadowsocksR {
@@ -664,6 +671,7 @@ pub enum RuleKind {
     GeoIp,
     ProcessName,
     ProcessPath,
+    ProcessDir,
     Network,
     RuleSet,
     And,
@@ -720,6 +728,12 @@ pub struct TunConfig {
     pub dns_hijack: bool,
     #[serde(default)]
     pub override_destination: bool,
+    /// When `true`, TUN packets that do not match an App Lock rule are sent `DIRECT` instead of
+    /// entering the global router. Local explicit proxy inbounds (`SOCKS5`/`HTTP`/`Mixed`) still
+    /// follow the global router as usual, decoupling App Lock transparent interception from global
+    /// TUN mode.
+    #[serde(default)]
+    pub app_lock_only: bool,
 }
 
 impl Default for TunConfig {
@@ -736,12 +750,17 @@ impl Default for TunConfig {
             auto_route: false,
             dns_hijack: false,
             override_destination: false,
+            app_lock_only: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoreConfig {
+    #[serde(default)]
+    pub app_lock: Option<AppLockConfig>,
+    #[serde(default)]
+    pub find_process: bool,
     pub mode: RoutingMode,
     pub inbound: InboundConfig,
     pub default_proxy: String,
@@ -755,4 +774,43 @@ pub struct CoreConfig {
     pub tun: Option<TunConfig>,
     #[serde(default)]
     pub outbound_interface_index: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<AppLockRule>,
+    #[serde(default = "default_true")]
+    pub close_connections: bool,
+    #[serde(default)]
+    pub strict_unknown_process: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLockRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub matcher: AppMatcher,
+    pub action: AppLockAction,
+    #[serde(default)]
+    pub include_children: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum AppMatcher {
+    ProcessPath(String),
+    ProcessDir(String),
+    ProcessName(String),
+    AndroidPackage(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppLockAction {
+    ProxyOnly { outbound: String },
+    DirectOnly,
+    Block,
 }

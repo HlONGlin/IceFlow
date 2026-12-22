@@ -74,6 +74,13 @@ data class ServerProfile(
     val composition: ProxyComposition? = null,
     /** Locally created nodes survive refresh when placed inside a subscription group. */
     val manuallyAdded: Boolean = false,
+    val udpLatencyMs: Int? = null,
+    val lastLatencyKind: String = "",
+    val speedMbps: Double? = null,
+    val exitIpInfo: String? = null,
+    val todayUploadBytes: Long = 0,
+    val todayDownloadBytes: Long = 0,
+    val customRawYaml: String? = null,
 )
 
 @Serializable
@@ -102,6 +109,13 @@ data class Subscription(
     val sort: GroupSort = GroupSort.ORIGINAL,
     val frontNodeId: String? = null,
     val landingNodeId: String? = null,
+    val enabled: Boolean = true,
+    val totalBytes: Long = 0,
+    val expireAt: Long = 0,
+    val userAgent: String = "",
+    val customHeaders: Map<String, String> = emptyMap(),
+    val includeRegex: String = "",
+    val excludeRegex: String = "",
 )
 
 @Serializable
@@ -115,6 +129,8 @@ data class LocalGroup(
     val balanceNodeIds: List<String> = emptyList(),
     val balanceTestUrl: String = "",
     val balanceIntervalSeconds: Int = 300,
+    val managedNodeIds: List<String> = emptyList(),
+    val pausedSubscription: Subscription? = null,
 )
 
 @Serializable
@@ -281,6 +297,12 @@ data class AppSettings(
     val appProxyMode: Boolean = false,
     val language: String = "zh-CN",
     val tunMtu: Int = DEFAULT_TUN_MTU,
+    val appLock: AppLockConfig = AppLockConfig(),
+    val routingProfiles: List<RoutingProfile> = emptyList(),
+    val activeRoutingProfileId: String? = null,
+    val speedTestConcurrency: Int = 6,
+    val checkUpdateViaProxy: Boolean = true,
+    val floatingBubbleEnabled: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_TUN_MTU = 1500
@@ -288,16 +310,39 @@ data class AppSettings(
         val TUN_MTU_RANGE = 1280..1500
     }
 
-    val effectiveRoutingRules: List<RoutingRule> get() = routingRules + expandedRemoteRules
+    fun selectRoutingProfile(id: String?): AppSettings {
+        require(id == null || routingProfiles.any { it.id == id })
+        return if (id == activeRoutingProfileId) this else copy(activeRoutingProfileId = id, expandedRemoteRules = emptyList())
+    }
 
-    fun hasSameConnection(other: AppSettings): Boolean = copy(
+    fun reorderRoutingProfiles(ids: List<String>): AppSettings {
+        val byId = routingProfiles.associateBy { it.id }
+        return copy(routingProfiles = (ids + byId.keys).distinct().mapNotNull(byId::get))
+    }
+
+    val activeRoutingProfile get() = routingProfiles.firstOrNull { it.id == activeRoutingProfileId }
+    val effectiveRoutingRules get() = (activeRoutingProfile?.rules ?: routingRules) + expandedRemoteRules
+    fun effectiveSettings(): AppSettings = activeRoutingProfile?.let {
+        copy(routingMode = it.mode, routingRules = it.rules, remoteRuleSets = it.remoteRuleSets)
+    } ?: this
+
+    fun hasSameConnection(other: AppSettings): Boolean = effectiveSettings().copy(
         theme = other.theme, nightMode = other.nightMode, language = other.language, textSize = other.textSize,
         showTrafficStats = other.showTrafficStats, logRetentionDays = other.logRetentionDays,
         showNodeLatency = other.showNodeLatency, showPublicIp = other.showPublicIp,
         testUrl = other.testUrl,
-    ) == other
+        speedTestConcurrency = other.speedTestConcurrency,
+        checkUpdateViaProxy = other.checkUpdateViaProxy,
+        floatingBubbleEnabled = other.floatingBubbleEnabled,
+        routingProfiles = other.routingProfiles,
+    ) == other.effectiveSettings()
 
     fun validate() {
+        appLock.validate()
+        require(speedTestConcurrency in 4..8)
+        require(routingProfiles.distinctBy { it.id }.size == routingProfiles.size)
+        require(activeRoutingProfileId == null || activeRoutingProfile != null)
+        routingProfiles.forEach(RoutingProfile::validate)
         require(tunMtu in TUN_MTU_RANGE) { "VPN MTU must be between ${TUN_MTU_RANGE.first} and ${TUN_MTU_RANGE.last}" }
         require(httpPort in 1024..65535) { "HTTP port must be between 1024 and 65535" }
         require(!(socksEnabled && httpEnabled && socksPort == httpPort)) { "SOCKS and HTTP ports must be different" }

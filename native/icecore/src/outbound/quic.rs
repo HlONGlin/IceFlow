@@ -50,10 +50,14 @@ fn default_transport() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
     transport.max_idle_timeout(Some(quinn::VarInt::from_u32(60_000).into()));
-    transport.stream_receive_window((8 * 1024 * 1024u32).into());
-    transport.receive_window((16 * 1024 * 1024u32).into());
-    transport.send_window(8 * 1024 * 1024);
-    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.stream_receive_window((16 * 1024 * 1024u32).into());
+    transport.receive_window((32 * 1024 * 1024u32).into());
+    transport.send_window(16 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    transport.initial_rtt(Duration::from_millis(100));
+    transport.min_mtu(1200);
+    transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     transport
 }
 
@@ -151,6 +155,7 @@ impl QuicClient {
             tls,
             vec![b"h3".to_vec()],
             Options {
+                congestion: Some("bbr"),
                 pin: pin.map(super::tls::parse_pin).transpose()?,
                 ..Options::default()
             },

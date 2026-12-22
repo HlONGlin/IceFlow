@@ -1,17 +1,18 @@
 use std::{
-    collections::{HashMap, VecDeque},
-    io::{self, IoSlice},
+    collections::HashMap,
+    io,
+    pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU8, Ordering},
         Arc, Mutex, Weak,
     },
+    task::{Context, Poll},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
-use chacha20poly1305::XChaCha20Poly1305;
 use rand::Rng;
 use tokio::{
-    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, oneshot, watch, Notify},
     time::{self, Duration, Instant},
 };
@@ -20,21 +21,24 @@ use tokio_util::sync::CancellationToken;
 use crate::traits::BoxedStream;
 
 use super::{
-    invalid, Metadata, WireCodec, ACK, ACK_REPLY, CHUNK, CLOSE, CLOSE_REPLY, HEADER, NONCE, OPEN,
-    OPEN_REPLY, RECEIVE, SEND, TAG, TUNNEL_IDLE_TTL,
+    invalid, Metadata, MieruCipher, WireCodec, ACK, ACK_REPLY, CHUNK, CLOSE, CLOSE_REPLY, OPEN,
+    OPEN_REPLY, RECEIVE, SEND, TUNNEL_IDLE_TTL,
 };
+#[cfg(test)]
+use super::{HEADER, NONCE, TAG};
 
 const ACK_BATCH: u32 = 4;
 const ACK_DELAY: Duration = Duration::from_millis(5);
-pub(super) const RECEIVE_QUEUE: usize = 1024;
-pub(super) const MAX_RECEIVE_WINDOW: u16 = 512;
-const LOW_RECEIVE_WINDOW: u16 = 64;
-const REOPEN_RECEIVE_WINDOW: u16 = 256;
-pub(super) const STREAM_BUFFER: usize = 512 * 1024;
+pub(super) const RECEIVE_QUEUE: usize = 2048;
+pub(super) const MAX_RECEIVE_WINDOW: u16 = 1024;
+const LOW_RECEIVE_WINDOW: u16 = 128;
+const REOPEN_RECEIVE_WINDOW: u16 = 512;
+#[cfg(test)]
+pub(super) const STREAM_BUFFER: usize = 0;
+const UPLOAD_BUFFER: usize = 256 * 1024;
 const INITIAL_PEER_WINDOW: u16 = 1024;
-const READ_BUFFER: usize = 128 * 1024;
+const READ_BUFFER: usize = 256 * 1024;
 const WRITE_BATCH: usize = 512 * 1024;
-const DOWNLOAD_BATCH: usize = 16;
 const PEER_WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Tunnel {
@@ -55,6 +59,7 @@ struct State {
 struct Route {
     input: mpsc::Sender<Event>,
     receive: Arc<ReceiveCredit>,
+    remote_close: Arc<AtomicU8>,
     failed: CancellationToken,
     credit: watch::Sender<PeerCredit>,
     next_send: Arc<AtomicU32>,
@@ -97,6 +102,13 @@ impl PeerCredit {
 
 impl Route {
     fn push(&self, sequence: u32, data: Bytes) -> bool {
+        if data.is_empty() {
+            self.receive
+                .sequence
+                .store(sequence.wrapping_add(1), Ordering::Release);
+            self.receive.changed.notify_one();
+            return true;
+        }
         if self.receive.queued.load(Ordering::Acquire) >= RECEIVE_QUEUE as u32 {
             return false;
         }
@@ -137,13 +149,13 @@ struct Command {
 
 enum Event {
     Data(Bytes),
-    Close(u8),
+    Close,
 }
 
 impl Tunnel {
     pub(super) fn new(
         socket: BoxedStream,
-        cipher: XChaCha20Poly1305,
+        cipher: MieruCipher,
         username: String,
         capacity: usize,
         pattern: Arc<super::pattern::Pattern>,
@@ -170,7 +182,7 @@ impl Tunnel {
         tokio::spawn(async move {
             tokio::select! {
                 _ = closed.cancelled() => {}
-                _ = read_frames(BufReader::with_capacity(READ_BUFFER, reader), WireCodec::new(read_key, String::new()), weak.clone()) => {
+                _ = read_frames(reader, WireCodec::new(read_key, String::new()), weak.clone()) => {
                     if let Some(tunnel) = weak.upgrade() {
                         let mut state = tunnel.state.lock().unwrap();
                         state.accepting = false;
@@ -252,17 +264,26 @@ impl Tunnel {
             ack: 0,
             window: INITIAL_PEER_WINDOW,
         });
+        let remote_close = Arc::new(AtomicU8::new(0));
         state.sessions.insert(
             id,
             Route {
                 input,
                 receive: receive.clone(),
+                remote_close: remote_close.clone(),
                 failed: failed.clone(),
                 credit,
                 next_send: next_send.clone(),
             },
         );
-        let (stream, worker) = tokio_io::duplex(STREAM_BUFFER);
+        let (upload, worker) = tokio_io::duplex(UPLOAD_BUFFER);
+        let stream = DirectStream {
+            upload,
+            events,
+            current: Bytes::new(),
+            eof: false,
+            receive: receive.clone(),
+        };
         let tunnel = self.clone();
         tokio::spawn(async move {
             let session = Session {
@@ -275,7 +296,7 @@ impl Tunnel {
                 sent_window: MAX_RECEIVE_WINDOW,
             };
             let _ = session
-                .run(worker, events, peer, failed, Bytes::from(request))
+                .run(worker, remote_close, peer, failed, Bytes::from(request))
                 .await;
         });
         Some(Box::new(stream))
@@ -292,7 +313,17 @@ impl Tunnel {
                 route.update_credit(meta);
                 return;
             }
-            CLOSE | CLOSE_REPLY => route.input.try_send(Event::Close(meta.kind)).is_ok(),
+            CLOSE | CLOSE_REPLY => {
+                let sent = route.input.try_send(Event::Close).is_ok();
+                if sent {
+                    route.remote_close.store(
+                        if meta.kind == CLOSE { CLOSE_REPLY } else { 1 },
+                        Ordering::Release,
+                    );
+                    route.receive.changed.notify_one();
+                }
+                sent
+            }
             OPEN_REPLY if meta.seq == 0 && sequence == 0 => route.push(sequence, data),
             RECEIVE if meta.seq != 0 && meta.seq == sequence => {
                 route.update_credit(meta);
@@ -314,6 +345,77 @@ impl Drop for Tunnel {
     }
 }
 
+struct DirectStream {
+    upload: tokio_io::DuplexStream,
+    events: mpsc::Receiver<Event>,
+    current: Bytes,
+    eof: bool,
+    receive: Arc<ReceiveCredit>,
+}
+
+impl AsyncRead for DirectStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.eof || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        while this.current.is_empty() {
+            match this.events.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Event::Data(bytes))) => {
+                    if bytes.is_empty() {
+                        let prev = this.receive.queued.fetch_sub(1, Ordering::AcqRel);
+                        if RECEIVE_QUEUE.saturating_sub(prev as usize)
+                            <= usize::from(REOPEN_RECEIVE_WINDOW)
+                        {
+                            this.receive.changed.notify_one();
+                        }
+                        continue;
+                    }
+                    this.current = bytes;
+                    break;
+                }
+                Poll::Ready(Some(Event::Close)) | Poll::Ready(None) => {
+                    this.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+        let len = this.current.len().min(buf.remaining());
+        buf.put_slice(&this.current[..len]);
+        this.current.advance(len);
+        if this.current.is_empty() {
+            let prev = this.receive.queued.fetch_sub(1, Ordering::AcqRel);
+            if RECEIVE_QUEUE.saturating_sub(prev as usize) <= usize::from(REOPEN_RECEIVE_WINDOW) {
+                this.receive.changed.notify_one();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for DirectStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.upload).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.upload).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.upload).poll_shutdown(cx)
+    }
+}
+
 struct Session {
     tunnel: Arc<Tunnel>,
     id: u32,
@@ -327,13 +429,12 @@ struct Session {
 impl Session {
     async fn run(
         mut self,
-        worker: tokio_io::DuplexStream,
-        mut events: mpsc::Receiver<Event>,
+        mut reader: tokio_io::DuplexStream,
+        remote_close: Arc<AtomicU8>,
         mut peer: watch::Receiver<PeerCredit>,
         failed: CancellationToken,
         request: Bytes,
     ) -> io::Result<()> {
-        let (mut reader, mut writer) = tokio_io::split(worker);
         let mut data = vec![0; self.tunnel.max_payload];
         let closed = self.tunnel.closed.clone();
         let close = tokio::select! {
@@ -342,8 +443,6 @@ impl Session {
             _ = failed.cancelled() => CLOSE,
             result = async {
                 self.send(OPEN, request, false).await?;
-                let mut pending = VecDeque::<Bytes>::with_capacity(DOWNLOAD_BATCH);
-                let mut pending_close = None;
                 let mut upload = 0;
                 let mut waiting_for_credit = false;
                 let mut ack_pending = false;
@@ -354,10 +453,13 @@ impl Session {
                 tokio::pin!(credit_timer);
                 let output = self.tunnel.output.clone();
                 loop {
-                    if pending.is_empty() {
-                        if let Some(close) = pending_close {
-                            return Ok(close);
-                        }
+                    let close_flag = remote_close.load(Ordering::Acquire);
+                    if close_flag != 0 {
+                        return Ok::<_, io::Error>(if close_flag == CLOSE_REPLY {
+                            CLOSE_REPLY
+                        } else {
+                            0
+                        });
                     }
                     let credit = *peer.borrow_and_update();
                     if upload != 0 && !waiting_for_credit {
@@ -379,48 +481,6 @@ impl Session {
                     }
                     tokio::select! {
                         _ = receive.changed.notified() => {}
-                        next = events.recv(), if pending.is_empty() => match next {
-                            Some(Event::Data(bytes)) => {
-                                pending.push_back(bytes);
-                                for _ in 1..DOWNLOAD_BATCH {
-                                    match events.try_recv() {
-                                        Ok(Event::Data(bytes)) => pending.push_back(bytes),
-                                        Ok(Event::Close(kind)) => {
-                                            pending_close = Some(if kind == CLOSE { CLOSE_REPLY } else { 0 });
-                                            break;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                            Some(Event::Close(CLOSE)) => return Ok::<_, io::Error>(CLOSE_REPLY),
-                            Some(Event::Close(_)) | None => return Ok(0),
-                        },
-                        written = async {
-                            let mut slices = [IoSlice::new(&[]); DOWNLOAD_BATCH];
-                            let mut count = 0;
-                            for bytes in pending.iter().filter(|bytes| !bytes.is_empty()) {
-                                slices[count] = IoSlice::new(bytes);
-                                count += 1;
-                            }
-                            if count == 0 { return Ok::<_, io::Error>(0); }
-                            let len = writer.write_vectored(&slices[..count]).await?;
-                            if len == 0 { return Err(io::ErrorKind::WriteZero.into()); }
-                            Ok(len)
-                        }, if !pending.is_empty() => {
-                            let mut len = written?;
-                            let mut count = 0;
-                            while let Some(bytes) = pending.front_mut() {
-                                if bytes.len() > len {
-                                    bytes.advance(len);
-                                    break;
-                                }
-                                len -= bytes.len();
-                                count += 1;
-                                pending.pop_front();
-                            }
-                            receive.queued.fetch_sub(count, Ordering::AcqRel);
-                        }
                         read = reader.read(&mut data), if upload == 0 => {
                             upload = read?;
                             if upload == 0 { return Ok(CLOSE); }
@@ -451,7 +511,7 @@ impl Session {
                 }
             } => result?,
         };
-        drop((reader, writer));
+        drop(reader);
         if close != 0 {
             tokio::select! {
                 _ = closed.cancelled() => {}
@@ -527,7 +587,25 @@ async fn read_frames(
 ) -> io::Result<()> {
     let mut slab = BytesMut::with_capacity(READ_BUFFER);
     loop {
-        let (meta, data) = read_frame_into(&mut reader, &mut codec, &mut slab).await?;
+        let header_len = codec.header_len();
+        fill_slab(&mut reader, &mut slab, header_len).await?;
+        let mut header = slab.split_to(header_len);
+        let meta = codec.read_metadata(&mut header)?;
+        let body_len = meta.body_len();
+        let data = if body_len == 0 {
+            Bytes::new()
+        } else {
+            fill_slab(&mut reader, &mut slab, body_len).await?;
+            let mut body = slab.split_to(body_len);
+            let len = codec.read_body(meta, &mut body)?;
+            if len == 0 {
+                Bytes::new()
+            } else {
+                body.advance(meta.prefix);
+                body.truncate(len);
+                body.freeze()
+            }
+        };
         let tunnel = tunnel
             .upgrade()
             .ok_or_else(|| invalid("Mieru tunnel closed"))?;
@@ -535,18 +613,31 @@ async fn read_frames(
     }
 }
 
+#[inline]
+async fn fill_slab(
+    reader: &mut (impl AsyncRead + Unpin),
+    slab: &mut BytesMut,
+    needed: usize,
+) -> io::Result<()> {
+    while slab.len() < needed {
+        if slab.capacity() - slab.len() < needed - slab.len() {
+            if slab.is_empty() && !slab.try_reclaim(READ_BUFFER.max(needed)) {
+                *slab = BytesMut::with_capacity(READ_BUFFER.max(needed));
+            } else {
+                slab.reserve((needed - slab.len()).max(READ_BUFFER / 4));
+            }
+        }
+        if reader.read_buf(slab).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "full"))]
 pub(super) async fn read_frame(
     reader: &mut (impl AsyncRead + Unpin),
     codec: &mut WireCodec,
-) -> io::Result<(Metadata, Bytes)> {
-    read_frame_into(reader, codec, &mut BytesMut::new()).await
-}
-
-async fn read_frame_into(
-    reader: &mut (impl AsyncRead + Unpin),
-    codec: &mut WireCodec,
-    slab: &mut BytesMut,
 ) -> io::Result<(Metadata, Bytes)> {
     let mut header = [0; NONCE + HEADER + TAG];
     let header = &mut header[..codec.header_len()];
@@ -556,22 +647,18 @@ async fn read_frame_into(
     if body_len == 0 {
         return Ok((meta, Bytes::new()));
     }
-    if !slab.try_reclaim(body_len) {
-        *slab = BytesMut::with_capacity(READ_BUFFER.max(body_len));
-    }
+    let mut slab = BytesMut::with_capacity(body_len);
     let mut body = reader.take(body_len as u64);
     while slab.len() < body_len {
-        if body.read_buf(slab).await? == 0 {
+        if body.read_buf(&mut slab).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    let len = codec.read_body(meta, slab)?;
+    let len = codec.read_body(meta, &mut slab)?;
     if len == 0 {
-        slab.clear();
         return Ok((meta, Bytes::new()));
     }
-    let mut data = slab.split_to(body_len);
-    data.advance(meta.prefix);
-    data.truncate(len);
-    Ok((meta, data.freeze()))
+    slab.advance(meta.prefix);
+    slab.truncate(len);
+    Ok((meta, slab.freeze()))
 }

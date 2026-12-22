@@ -725,15 +725,19 @@ pub(super) fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
     tokio_rustls::TlsAcceptor::from(Arc::new(test_server_tls(b"http/1.1")))
 }
 
+pub(super) fn test_key() -> Vec<u8> {
+    bytes_from_hex(concat!(
+        "302e020100300506032b6570042204200102030405060708090a0b0c0d0e0f10",
+        "1112131415161718191a1b1c1d1e1f20",
+    ))
+}
+
 pub(super) fn test_server_tls(alpn: &[u8]) -> rustls::ServerConfig {
     use rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         ServerConfig,
     };
-    let key = bytes_from_hex(concat!(
-        "302e020100300506032b6570042204200102030405060708090a0b0c0d0e0f10",
-        "1112131415161718191a1b1c1d1e1f20",
-    ));
+    let key = test_key();
     let mut config = ServerConfig::builder_with_provider(tls::tls_provider())
         .with_safe_default_protocol_versions()
         .unwrap()

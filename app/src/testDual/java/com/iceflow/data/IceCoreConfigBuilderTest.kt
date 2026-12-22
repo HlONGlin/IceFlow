@@ -172,4 +172,69 @@ class IceCoreConfigBuilderTest {
         assertTrue(expr.contains("DST-PORT=443"))
         assertTrue(expr.contains("NETWORK=udp"))
     }
+
+    @Test
+    fun compilesAppLockWithFailClosedBrokenBindingsAndActiveRoutingProfile() {
+        val activeNode = ServerProfile(id = "n1", name = "Active", protocol = Protocol.SOCKS, address = "127.0.0.1", port = 1080)
+        val targetNode = ServerProfile(id = "n2", name = "Target", protocol = Protocol.SOCKS, address = "127.0.0.2", port = 1081)
+        val store = ServerStore(servers = listOf(activeNode, targetNode), selectedId = activeNode.id)
+        val customProfile = com.iceflow.data.model.RoutingProfile(
+            id = "prof-1",
+            name = "Work",
+            mode = RoutingMode.RULE,
+            rules = listOf(
+                RoutingRule(
+                    id = "work-r1",
+                    name = "Work Direct",
+                    action = RouteAction.DIRECT,
+                    domains = listOf("domain:corp.internal"),
+                ),
+            ),
+        )
+        val settings = AppSettings(
+            routingProfiles = listOf(customProfile),
+            activeRoutingProfileId = customProfile.id,
+            appLock = com.iceflow.data.model.AppLockConfig(
+                enabled = true,
+                closeConnections = true,
+                strictUnknown = true,
+                rules = listOf(
+                    com.iceflow.data.model.AppLockRule(
+                        id = "l1",
+                        packageName = "com.example.chat",
+                        action = com.iceflow.data.model.AppLockAction.PROXY_ONLY,
+                        targetOutboundId = "node:n2",
+                    ),
+                    com.iceflow.data.model.AppLockRule(
+                        id = "l2",
+                        packageName = "com.example.broken",
+                        action = com.iceflow.data.model.AppLockAction.PROXY_ONLY,
+                        targetOutboundId = "node:deleted-id",
+                    ),
+                    com.iceflow.data.model.AppLockRule(
+                        id = "l3",
+                        packageName = "com.example.bank",
+                        action = com.iceflow.data.model.AppLockAction.DIRECT_ONLY,
+                    ),
+                ),
+            ),
+        )
+
+        val cfg = parse(IceCoreConfigBuilder.build(activeNode, settings, store = store))
+        assertTrue(cfg["find_process"]!!.jsonPrimitive.content == "true")
+        val appLock = cfg["app_lock"]!!.jsonObject
+        assertEquals("true", appLock["enabled"]!!.jsonPrimitive.content)
+        assertEquals("true", appLock["strictUnknownProcess"]!!.jsonPrimitive.content)
+        val compiledRules = appLock["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(3, compiledRules.size)
+        assertEquals("android_package", compiledRules[0]["matcher"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("proxy_only", compiledRules[0]["action"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertTrue(compiledRules[0]["action"]!!.jsonObject["outbound"]!!.jsonPrimitive.content.startsWith("rule-target-"))
+        // Fail-Closed: deleted targetOutboundId MUST compile to block, never direct_only or default proxy
+        assertEquals("block", compiledRules[1]["action"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("direct_only", compiledRules[2]["action"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        // Active routing profile rules should be compiled
+        val routeRules = cfg["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(routeRules.any { it["value"]!!.jsonPrimitive.content == "corp.internal" && it["target"]!!.jsonPrimitive.content == "DIRECT" })
+    }
 }

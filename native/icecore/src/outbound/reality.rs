@@ -242,7 +242,10 @@ impl Reality {
             .ok_or_else(|| tls_error("ClientHello setup failed"))?;
         io.write_all(&written).await.map_err(handshake_error)?;
         io.flush().await.map_err(handshake_error)?;
-        connection.await.map_err(handshake_error)
+        connection
+            .await
+            .map(ClientStream::rustls)
+            .map_err(handshake_error)
     }
 }
 

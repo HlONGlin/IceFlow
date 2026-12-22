@@ -1,5 +1,7 @@
 package com.iceflow.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -11,7 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -66,7 +68,7 @@ import kotlinx.coroutines.launch
         Column(modifier.background(nodeSurface)) {
              ScrollableTabRow(
                  selectedTabIndex = pager.currentPage, edgePadding = 12.dp,
-                  modifier = Modifier.height(42.dp),
+                  modifier = Modifier.height(48.dp),
                   containerColor = colors.surface, contentColor = colors.primary,
                   indicator = { positions ->
                       if (positions.isNotEmpty()) {
@@ -82,12 +84,11 @@ import kotlinx.coroutines.launch
                 groups.forEachIndexed { index, group ->
                     val selected = pager.currentPage == index
                     val textColor by animateColorAsState(if (selected) colors.primary else colors.onSurfaceVariant, tween(380), label = "groupText")
-                    Box(Modifier.height(38.dp)
+                    Box(Modifier.height(48.dp).widthIn(min = 48.dp, max = 220.dp).clip(RoundedCornerShape(12.dp))
                         .selectable(selected = selected, role = Role.Tab,
-                            interactionSource = remember { MutableInteractionSource() }, indication = null,
                             onClick = { scope.launch { pager.animateScrollToPage(index, animationSpec = tween(480, easing = FastOutSlowInEasing)) } })
                         .padding(horizontal = 16.dp).testTag("group-tab:${group.key}"), contentAlignment = Alignment.Center) {
-                        Text(group.name, color = textColor, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                        Text(group.name, color = textColor, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -156,7 +157,7 @@ import kotlinx.coroutines.launch
                     scaleX = 1.025f; scaleY = 1.025f
                 }
             }) {
-                val handle = Modifier.size(40.dp).testTag("group-drag:${group.key}")
+                val handle = dragTouchTarget(active).testTag("group-drag:${group.key}")
                     .semantics {
                         customActions = listOf("上移" to -1, "下移" to 1).map { (label, offset) ->
                             CustomAccessibilityAction(label) {
@@ -238,7 +239,7 @@ import kotlinx.coroutines.launch
                     scaleX = 1.025f; scaleY = 1.025f
                 }
             }) {
-                val handle = Modifier.size(48.dp).testTag("node-drag:${server.id}")
+                val handle = dragTouchTarget(active).testTag("node-drag:${server.id}")
                     .semantics {
                         customActions = listOf("上移" to -1, "下移" to 1).map { (label, offset) ->
                             CustomAccessibilityAction(label) {
@@ -263,4 +264,28 @@ import kotlinx.coroutines.launch
             }
         }
     }
+}
+
+@Composable
+private fun dragTouchTarget(active: Boolean): Modifier {
+    var pressed by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    return Modifier.size(48.dp)
+        .background(when {
+            active -> colors.primaryContainer
+            pressed -> colors.primary.copy(alpha = 0.12f)
+            else -> Color.Transparent
+        }, RoundedCornerShape(12.dp))
+        .pointerInput(Unit) {
+            // Observe the press without consuming the drag recognizer's events.
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                pressed = true
+                try {
+                    while (awaitPointerEvent().changes.any { it.pressed }) Unit
+                } finally {
+                    pressed = false
+                }
+            }
+        }
 }

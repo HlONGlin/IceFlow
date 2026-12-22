@@ -22,8 +22,13 @@ internal object CoreVariantBridge {
     val isReady: Boolean get() = runtime.isReady
     val stopFailureName: String get() = "Core"
     val supportsMieruProtobuf: Boolean get() = false
+    val supportsHotReload: Boolean get() = false
+    val supportsAppLock: Boolean get() = false
+    val supportsLiveConnections: Boolean get() = false
 
     fun registerVpnService(service: android.net.VpnService?) = Unit
+
+    fun registerUidResolver(resolver: com.iceflow.service.AndroidUidResolver?) = Unit
 
     fun onNetworkChange() = Unit
 
@@ -57,6 +62,30 @@ internal object CoreVariantBridge {
     fun isCoreRunning(): Boolean = runtime.isCoreRunning()
 
     fun start(config: String) = runtime.start(config)
+
+    fun reload(config: String, closeExisting: Boolean) {
+        throw UnsupportedOperationException("Hot reload is only supported on IceCore")
+    }
+
+    fun updateAppLocksJson(configJson: String): String = """{"policyGeneration":0,"closed":{"matched":0,"cancelled":0,"remaining":0}}"""
+
+    fun appLockDiagnosticsJson(): String = "{}"
+
+    fun connectionsSnapshotJson(): String = "[]"
+
+    fun closeConnection(id: String): Boolean = false
+
+    fun closeConnections(filterKind: String, filterValue: String = ""): String =
+        """{"matched":0,"cancelled":0,"remaining":0}"""
+
+    fun probeUdp(
+        profile: ServerProfile,
+        settings: AppSettings,
+        store: ServerStore?,
+        dnsHost: String = "1.1.1.1",
+        dnsPort: Int = 53,
+        timeoutMs: Long = 4_000L,
+    ): Int = throw UnsupportedOperationException("UDP probe requires IceCore")
 
     /**
      * The service owns/establishes/closes the original TUN ParcelFileDescriptor.

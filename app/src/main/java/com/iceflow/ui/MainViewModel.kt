@@ -5,11 +5,26 @@ import com.iceflow.BuildConfig
 import com.iceflow.IceFlowApp
 import com.iceflow.core.ConnectionProbe
 import com.iceflow.core.CoreVariantBridge
+import com.iceflow.data.ApkUpdater
 import com.iceflow.data.BackupCodec
 import com.iceflow.data.BoundedTextReader
 import com.iceflow.data.DeepLinkError
 import com.iceflow.data.DeepLinkRequest
+import com.iceflow.data.NodeProbeMetric
+import com.iceflow.data.SpeedtestEngine
+import com.iceflow.data.model.AppLockAction
+import com.iceflow.data.model.AppLockConfig
+import com.iceflow.data.model.AppLockRule
+import com.iceflow.data.model.RoutingProfile
+import com.iceflow.data.model.Subscription
+import com.iceflow.service.AndroidUidResolver
+import com.iceflow.service.AppHttpClient
 import com.iceflow.service.VpnState
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import com.iceflow.data.ShareLinkParser
 import com.iceflow.data.UpdateChecker
 import com.iceflow.data.model.AppLanguage
@@ -72,9 +87,36 @@ sealed interface UpdateState {
     data object Idle : UpdateState
     data object Checking : UpdateState
     data class Available(val info: UpdateInfo) : UpdateState
+    data class Downloading(val info: UpdateInfo) : UpdateState
     data class UpToDate(val version: String) : UpdateState
     data class Failed(val message: String) : UpdateState
 }
+
+/** 实时连接快照项（来自 IceCore `connections_snapshot`）。 */
+data class LiveConnectionItem(
+    val id: String,
+    val network: String,
+    val host: String,
+    val port: Int,
+    val outbound: String,
+    val rule: String,
+    val uploadBytes: Long,
+    val downloadBytes: Long,
+    val processId: Int? = null,
+    val processPath: String? = null,
+    val appLockId: String? = null,
+)
+
+/** 应用锁运行态诊断数据（来自 IceCore `app_lock_diagnostics`）。 */
+data class AppLockDiagnostics(
+    val enabled: Boolean = false,
+    val activeRuleCount: Int = 0,
+    val lookupFound: Long = 0,
+    val lookupNotFound: Long = 0,
+    val lockedProxyHits: Long = 0,
+    val lockedDirectHits: Long = 0,
+    val lockedProxyBlocked: Long = 0,
+)
 
 /** 订阅预览的完整内容，确认后写入仓库。 */
 data class SubscriptionPreview(
@@ -107,6 +149,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     internal val nodeTest: StateFlow<NodeTestState> = _nodeTest.asStateFlow()
     private val _bulkTest = MutableStateFlow(BulkTestState())
     val bulkTest: StateFlow<BulkTestState> = _bulkTest.asStateFlow()
+    private val speedtestEngine = SpeedtestEngine()
+    private val _liveConnections = MutableStateFlow<List<LiveConnectionItem>>(emptyList())
+    val liveConnections: StateFlow<List<LiveConnectionItem>> = _liveConnections.asStateFlow()
+    private val _appLockDiagnostics = MutableStateFlow<AppLockDiagnostics?>(null)
+    val appLockDiagnostics: StateFlow<AppLockDiagnostics?> = _appLockDiagnostics.asStateFlow()
+    val liveLogs: StateFlow<List<com.iceflow.service.LogEntry>> = AppLog.entries
+    private var inspectorPollJob: Job? = null
+    private val uidResolver by lazy { AndroidUidResolver(getApplication()) }
     private val _refreshingSubscriptions = MutableStateFlow(false)
     val refreshingSubscriptions = _refreshingSubscriptions.asStateFlow()
     /** 正在刷新的订阅分组 ID，用于卡牌上的独立加载指示。 */
@@ -172,11 +222,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch {
-            vpnState.collectLatest { session ->
+            combine(
+                vpnState,
+                settings.map { it.showPublicIp }.distinctUntilChanged(),
+            ) { session, showPublicIp -> session to showPublicIp }.collectLatest { (session, showPublicIp) ->
                 connectionTestJob?.cancel()
                 _connectionTest.value = ConnectionTestState()
                 publicIpLookup.reset()
-                if (session is VpnState.Connected) {
+                if (session is VpnState.Connected && showPublicIp) {
                     publicIpLookup.query { lookupPublicIp(session) }
                 }
             }
@@ -192,13 +245,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (updateJob?.isActive == true) return
         if (manual) _updateState.value = UpdateState.Checking
         updateJob = viewModelScope.launch {
-            val result = UpdateChecker.check(appVersion, updatePrefs.githubToken)
+            val proxy = if (settings.value.checkUpdateViaProxy) AppHttpClient.activeProxyOrNull() else null
+            val result = UpdateChecker.check(
+                currentVersion = appVersion,
+                token = updatePrefs.githubToken,
+                socksPort = proxy?.port,
+                socksUser = proxy?.username.orEmpty(),
+                socksPass = proxy?.password.orEmpty(),
+            )
             val info = result.info
             _updateState.value = when {
                 info == null -> if (manual) UpdateState.Failed(result.error ?: "检查更新失败") else UpdateState.Idle
                 UpdateChecker.isNewer(info.version, appVersion) -> UpdateState.Available(info)
                 manual -> UpdateState.UpToDate(appVersion)
                 else -> UpdateState.Idle
+            }
+        }
+    }
+
+    /** 应用内下载校验 SHA-256 与签名后唤起系统安装器；若发布缺少摘要则返回 false 以便退回浏览器。 */
+    fun downloadAndInstallUpdate(info: UpdateInfo, onIntentReady: (android.content.Intent) -> Unit, onFallbackBrowser: (UpdateInfo) -> Unit) {
+        if (info.sha256.isNullOrBlank()) {
+            onFallbackBrowser(info)
+            dismissUpdate()
+            return
+        }
+        if (_updateState.value is UpdateState.Downloading) return
+        _updateState.value = UpdateState.Downloading(info)
+        viewModelScope.launch {
+            val proxy = if (settings.value.checkUpdateViaProxy) AppHttpClient.activeProxyOrNull() else null
+            runCatching {
+                val apk = ApkUpdater.download(
+                    context = getApplication(),
+                    info = info,
+                    token = updatePrefs.githubToken,
+                    socksPort = proxy?.port,
+                    socksUser = proxy?.username.orEmpty(),
+                    socksPass = proxy?.password.orEmpty(),
+                )
+                ApkUpdater.installIntent(getApplication(), apk)
+            }.onSuccess { intent ->
+                _updateState.value = UpdateState.Idle
+                onIntentReady(intent)
+            }.onFailure { err ->
+                _updateState.value = UpdateState.Failed("更新包校验或下载失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -374,23 +464,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             container.servers.setGroupSort(groupId, GroupSort.LATENCY)
             return
         }
-        _testing.value = true
-        _bulkTest.value = BulkTestState(testing = true, nodes = nodes)
-        viewModelScope.launch {
-            val results = linkedMapOf<String, Int>()
-            try {
-                nodes.forEachIndexed { index, server ->
-                    _bulkTest.value = BulkTestState(true, nodes, server.id, index, results.toMap())
-                    val latency = measure(server)
-                    results[server.id] = latency
-                    container.servers.updateLatency(server.id, latency)
-                    _bulkTest.value = BulkTestState(true, nodes, if (index + 1 < nodes.size) nodes[index + 1].id else null, index + 1, results.toMap())
-                }
-                container.servers.setGroupSort(groupId, GroupSort.LATENCY)
-            } finally {
-                _testing.value = false
-                _bulkTest.value = BulkTestState(false, nodes, null, nodes.size, results.toMap())
-            }
+        runConcurrentSpeedtest(nodes, SpeedtestEngine.Kind.RealDelay) {
+            container.servers.setGroupSort(groupId, GroupSort.LATENCY)
         }
     }
 
@@ -500,9 +575,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun refreshOne(url: String, name: String, expectedId: String? = null) {
         runCatching {
-            val download = SubscriptionFetcher.fetch(url)
-            val servers = withContext(Dispatchers.Default) {
+            val existing = expectedId?.let { id -> store.value.subscriptions.firstOrNull { it.id == id } }
+            val proxy = AppHttpClient.activeProxyOrNull()
+            val download = if (existing != null) {
+                SubscriptionFetcher.fetch(
+                    subscription = existing.copy(url = url),
+                    socksPort = proxy?.port,
+                    socksUser = proxy?.username.orEmpty(),
+                    socksPass = proxy?.password.orEmpty(),
+                )
+            } else {
+                SubscriptionFetcher.fetch(
+                    url = url,
+                    socksPort = proxy?.port,
+                    socksUser = proxy?.username.orEmpty(),
+                    socksPass = proxy?.password.orEmpty(),
+                )
+            }
+            val parsed = withContext(Dispatchers.Default) {
                 ShareLinkParser.parseMany(download.body)
+            }
+            val includeRe = existing?.includeRegex?.takeIf { it.isNotBlank() }?.let(::Regex)
+            val excludeRe = existing?.excludeRegex?.takeIf { it.isNotBlank() }?.let(::Regex)
+            val servers = parsed.filter { node ->
+                (includeRe == null || includeRe.containsMatchIn(node.name)) &&
+                    (excludeRe == null || !excludeRe.containsMatchIn(node.name))
             }
             check(servers.isNotEmpty()) { "订阅中没有可识别的节点" }
             withContext(Dispatchers.IO) {
@@ -523,20 +620,223 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _messages.tryEmit(s("node.test.singleConnected"))
             return
         }
+        runConcurrentSpeedtest(nodes, SpeedtestEngine.Kind.RealDelay)
+    }
+
+    fun runConcurrentSpeedtest(
+        nodes: List<ServerProfile>,
+        kind: SpeedtestEngine.Kind = SpeedtestEngine.Kind.RealDelay,
+        onFinished: (() -> Unit)? = null,
+    ) {
+        if (_testing.value || _nodeTest.value.testing || nodes.isEmpty()) return
         _testing.value = true
         _bulkTest.value = BulkTestState(testing = true, nodes = nodes)
         viewModelScope.launch {
-            val results = linkedMapOf<String, Int>()
-            nodes.forEachIndexed { index, server ->
-                _bulkTest.value = BulkTestState(true, nodes, server.id, index, results.toMap())
-                val latency = measure(server)
-                results[server.id] = latency
-                container.servers.updateLatency(server.id, latency)
-                _bulkTest.value = BulkTestState(true, nodes, if (index + 1 < nodes.size) nodes[index + 1].id else null, index + 1, results.toMap())
+            val aggregated = linkedMapOf<String, Int>()
+            try {
+                speedtestEngine.run(
+                    nodes = nodes,
+                    kind = kind,
+                    concurrency = settings.value.speedTestConcurrency,
+                    realDelay = { server -> measure(server) },
+                    udpProbe = { server ->
+                        withContext(Dispatchers.IO) {
+                            runCatching { CoreVariantBridge.probeUdp(server, settings.value, store.value) }.getOrDefault(-1)
+                        }
+                    },
+                    onProgress = { batch ->
+                        batch.forEach { (id, metric) ->
+                            val value = when (kind) {
+                                SpeedtestEngine.Kind.UdpProbe -> metric.udpLatencyMs ?: -1
+                                else -> metric.latencyMs ?: -1
+                            }
+                            aggregated[id] = value
+                        }
+                        _bulkTest.value = BulkTestState(
+                            testing = true,
+                            nodes = nodes,
+                            currentId = null,
+                            completed = aggregated.size,
+                            results = aggregated.toMap(),
+                        )
+                    },
+                    onResults = { allMetrics ->
+                        container.servers.updateProbeMetricsBatch(allMetrics)
+                    },
+                )
+                onFinished?.invoke()
+            } finally {
+                _testing.value = false
+                _bulkTest.value = BulkTestState(
+                    testing = false,
+                    nodes = nodes,
+                    currentId = null,
+                    completed = aggregated.size,
+                    results = aggregated.toMap(),
+                )
             }
-            _testing.value = false
-            _bulkTest.value = BulkTestState(false, nodes, null, nodes.size, results.toMap())
         }
+    }
+
+    fun cancelSpeedtest() {
+        speedtestEngine.cancel()
+        _testing.value = false
+    }
+
+    /** 可见性门控的监视器采样：仅在 Inspector 界面打开时每秒读取一次内核连接快照与 AppLock 诊断。 */
+    fun setInspectorVisible(visible: Boolean) {
+        inspectorPollJob?.cancel()
+        inspectorPollJob = null
+        if (!visible) return
+        inspectorPollJob = viewModelScope.launch {
+            while (true) {
+                if (VpnController.isConnected) {
+                    val snapshot = withContext(Dispatchers.IO) { VpnController.connectionsSnapshotJson() }
+                    val diag = withContext(Dispatchers.IO) { VpnController.appLockDiagnosticsJson() }
+                    _liveConnections.value = parseConnectionsSnapshot(snapshot)
+                    _appLockDiagnostics.value = parseAppLockDiagnostics(diag)
+                } else {
+                    _liveConnections.value = emptyList()
+                    _appLockDiagnostics.value = null
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    fun refreshAppLockDiagnostics() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _appLockDiagnostics.value = parseAppLockDiagnostics(VpnController.appLockDiagnosticsJson())
+        }
+    }
+
+    fun closeConnection(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (VpnController.closeConnection(id)) {
+                _liveConnections.value = parseConnectionsSnapshot(VpnController.connectionsSnapshotJson())
+            }
+        }
+    }
+
+    fun closeAllConnections() {
+        viewModelScope.launch(Dispatchers.IO) {
+            VpnController.closeConnectionsJson("all")
+            _liveConnections.value = parseConnectionsSnapshot(VpnController.connectionsSnapshotJson())
+        }
+    }
+
+    fun updateAppLock(transform: (AppLockConfig) -> AppLockConfig) {
+        container.settings.update { current -> current.copy(appLock = transform(current.appLock)) }
+    }
+
+    fun quickLockApp(packageName: String, action: AppLockAction) {
+        val normalized = packageName.trim()
+        if (normalized.isEmpty()) return
+        updateAppLock { cfg ->
+            val existing = cfg.rules.firstOrNull { it.packageName.equals(normalized, ignoreCase = true) }
+            val nextRules = if (existing != null) {
+                cfg.rules.map { if (it.id == existing.id) it.copy(enabled = true, action = action) else it }
+            } else {
+                cfg.rules + AppLockRule(packageName = normalized, action = action)
+            }
+            cfg.copy(enabled = true, rules = nextRules)
+        }
+        _messages.tryEmit("已为 $normalized 添加应用锁")
+    }
+
+    fun sharedPackagesFor(packageName: String): List<String> = uidResolver.sharedPackagesFor(packageName)
+
+    fun clearLiveLogs() {
+        AppLog.clear(getApplication())
+    }
+
+    fun selectRoutingProfile(profileId: String?) {
+        container.settings.update { current ->
+            val next = current.copy(activeRoutingProfileId = profileId)
+            val effective = next.effectiveSettings()
+            next.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(effective.remoteRuleSets))
+        }
+    }
+
+    fun createRoutingProfile(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        container.settings.update { current ->
+            val effective = current.effectiveSettings()
+            val profile = RoutingProfile(
+                name = trimmed,
+                mode = effective.routingMode,
+                rules = effective.routingRules,
+                remoteRuleSets = effective.remoteRuleSets,
+            )
+            current.copy(
+                routingProfiles = current.routingProfiles + profile,
+                activeRoutingProfileId = profile.id,
+            )
+        }
+    }
+
+    fun deleteRoutingProfile(profileId: String) {
+        container.settings.update { current ->
+            val remaining = current.routingProfiles.filterNot { it.id == profileId }
+            val nextActive = if (current.activeRoutingProfileId == profileId) null else current.activeRoutingProfileId
+            val next = current.copy(routingProfiles = remaining, activeRoutingProfileId = nextActive)
+            val effective = next.effectiveSettings()
+            next.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(effective.remoteRuleSets))
+        }
+    }
+
+    fun pauseSubscriptionToLocalGroup(id: String) {
+        SubscriptionScheduler.cancel(getApplication(), id)
+        container.servers.pauseSubscriptionToLocalGroup(id)
+    }
+
+    fun saveSubscriptionOptions(subscription: Subscription) {
+        container.servers.saveSubscriptionOptions(subscription)
+        SubscriptionScheduler.schedule(getApplication(), subscription)
+    }
+
+    private fun parseConnectionsSnapshot(raw: String?): List<LiveConnectionItem> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        LiveConnectionItem(
+                            id = o.optString("id"),
+                            network = o.optString("network", "tcp"),
+                            host = o.optString("host").ifBlank { o.optString("source") },
+                            port = o.optInt("port", 0),
+                            outbound = o.optString("outbound", ""),
+                            rule = o.optString("rule", ""),
+                            uploadBytes = o.optLong("upload", 0L),
+                            downloadBytes = o.optLong("download", 0L),
+                            processId = if (o.has("process_id") && !o.isNull("process_id")) o.optInt("process_id") else null,
+                            processPath = o.optString("process_path").takeIf { it.isNotBlank() },
+                            appLockId = o.optString("app_lock_id").takeIf { it.isNotBlank() },
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseAppLockDiagnostics(raw: String?): AppLockDiagnostics? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            AppLockDiagnostics(
+                enabled = o.optBoolean("enabled", false),
+                activeRuleCount = o.optInt("activeRuleCount", 0),
+                lookupFound = o.optLong("lookupFound", 0L),
+                lookupNotFound = o.optLong("lookupNotFound", 0L),
+                lockedProxyHits = o.optLong("lockedProxyHits", 0L),
+                lockedDirectHits = o.optLong("lockedDirectHits", 0L),
+                lockedProxyBlocked = o.optLong("lockedProxyBlocked", 0L),
+            )
+        }.getOrNull()
     }
 
     fun testOne(server: ServerProfile) {
@@ -574,7 +874,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun restoreBackup(text: String) {
-        val backup = withContext(Dispatchers.IO) { BackupCodec.decode(text) }
+        val decoded = withContext(Dispatchers.IO) { BackupCodec.decodeWithWarnings(text) }
+        val backup = decoded.document
         VpnController.duringBackupRestore(
             requestStop = { VpnController.stop(getApplication()) },
         ) {
@@ -603,13 +904,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     throw error
                 }
                 previousStore.subscriptions.forEach { SubscriptionScheduler.cancel(getApplication(), it.id) }
-                backup.store.subscriptions.forEach { SubscriptionScheduler.schedule(getApplication(), it) }
+                backup.store.subscriptions.filter { it.enabled }.forEach { SubscriptionScheduler.schedule(getApplication(), it) }
                 previousSettings.remoteRuleSets.filter { old -> backup.settings.remoteRuleSets.none { it == old } }.forEach {
                     RemoteRuleSetScheduler.cancel(getApplication(), it.id)
                     container.routingRuleSets.delete(it.id)
                 }
-                backup.settings.remoteRuleSets.forEach { RemoteRuleSetScheduler.schedule(getApplication(), it) }
+                backup.settings.effectiveSettings().remoteRuleSets.forEach { RemoteRuleSetScheduler.schedule(getApplication(), it) }
             }
+        }
+        if (decoded.warnings.isNotEmpty()) {
+            _messages.tryEmit("恢复完成（提示：${decoded.warnings.first()}）")
         }
     }
 

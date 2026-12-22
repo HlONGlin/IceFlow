@@ -37,8 +37,10 @@ object ShareLinkParser {
         if (Regex("(?m)^---\\s*$").containsMatchIn(trimmed)) {
             return trimmed.split(Regex("(?m)^---\\s*$")).filter(String::isNotBlank).flatMap(::parseMany)
         }
+        com.iceflow.data.parser.ForeignFormatParsers.parse(trimmed).takeIf { it.isNotEmpty() }?.let { return it }
         if (ClashYamlParser.looksLike(trimmed)) return ClashYamlParser.parse(trimmed)
         val content = if (trimmed.contains("://")) trimmed else decodeBase64(trimmed) ?: trimmed
+        if (content != trimmed) com.iceflow.data.parser.ForeignFormatParsers.parse(content).takeIf { it.isNotEmpty() }?.let { return it }
         if (content != trimmed && ClashYamlParser.looksLike(content.trim())) return parseMany(content)
         return unfoldShareLinks(content).asSequence()
             .map { it.trim() }

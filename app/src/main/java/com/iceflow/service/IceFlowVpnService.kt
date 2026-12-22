@@ -95,11 +95,14 @@ class IceFlowVpnService : VpnService() {
     // 当前运行中核心实际应用的配置；仅在配置一致时才允许复用，防止沿用旧配置
     @Volatile private var activeCoreConfig: String? = null
     private var activeConfiguration: ConnectionConfiguration? = null
+    private var activeTunSignature: TunCaptureSignature? = null
+    private var activeRoutingKey: String? = null
+    private var uidResolver: AndroidUidResolver? = null
     private var persistedUp = 0L
     private var persistedDown = 0L
     private var persistedAt = 0L
     @Volatile private var destroyed = false
-    private val networks = mutableSetOf<Network>()
+    private var activeDefaultNetwork: Network? = null
     private var networkCallbackRegistered = false
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -108,7 +111,7 @@ class IceFlowVpnService : VpnService() {
     }
 
     private fun hasUnderlyingNetwork(): Boolean {
-        if (networks.isNotEmpty()) return true
+        if (activeDefaultNetwork != null) return true
         val network = connectivity.activeNetwork ?: return false
         val capabilities = connectivity.getNetworkCapabilities(network) ?: return false
         return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -119,6 +122,7 @@ class IceFlowVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         CoreVariantBridge.registerVpnService(this)
+        uidResolver = AndroidUidResolver(this).also { CoreVariantBridge.registerUidResolver(it) }
         Log.i(TAG, "[TIMING] service.onCreate")
         AppLog.write(this, "INFO", "[计时] service.onCreate")
         scope.launch {
@@ -136,39 +140,42 @@ class IceFlowVpnService : VpnService() {
                 .debounce(150)
                 .collect { commands.send(Command.Switch()) }
         }
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        runCatching { connectivity.registerNetworkCallback(request, networkCallback) }
+        runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }
             .onSuccess { networkCallbackRegistered = true }
-            .onFailure { AppLog.write(this, "WARN", "无法监听网络变化：${it.message}") }
+            .onFailure { AppLog.write(this, "WARN", "无法监听默认网络变化：${it.message}") }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "[TIMING] service.onStartCommand action=${intent?.action}")
         AppLog.write(this, "INFO", "[计时] service.onStartCommand action=${intent?.action}")
-        val currentState = VpnController.state.value
         val requestedAction = intent?.action
-        val command = when {
-            requestedAction == ACTION_STOP -> Command.Stop(startId)
-            requestedAction == ACTION_START -> when (VpnEntryPolicy.primary(currentState, VpnEntryPoint.NOTIFICATION)) {
-                VpnUserOperation.CONNECT -> Command.Start
-                VpnUserOperation.CANCEL, VpnUserOperation.STOP -> Command.Stop(startId)
-                VpnUserOperation.RETRY -> Command.RetryNow
-                VpnUserOperation.IGNORE -> return START_NOT_STICKY
-            }
-            requestedAction == ACTION_SWITCH -> Command.Switch(force = true)
-            requestedAction == ACTION_RETRY -> Command.RetryNow
+        val startedAsForeground = requestedAction == ACTION_START || requestedAction == null
+        if (startedAsForeground) {
+            // Android 8+ 严格契约：通过 startForegroundService 启动后，无论后续是否提前返回，
+            // 必须先满足 startForeground()，杜绝 ForegroundServiceDidNotStartInTimeException。
+            val connected = VpnController.state.value as? VpnState.Connected
+            val text = if (connected != null) getString(R.string.notification_connected, connected.serverName)
+            else getString(R.string.notification_connecting)
+            startForegroundCompat(buildNotification(text))
+        }
+        val command = when (requestedAction) {
+            ACTION_STOP -> Command.Stop(startId)
+            ACTION_START, null -> Command.Start
+            ACTION_SWITCH -> Command.Switch(force = true)
+            ACTION_RETRY -> Command.RetryNow
             else -> Command.Start
         }
         if (command !is Command.Stop && !VpnController.canStartConnection()) {
+            if (startedAsForeground) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
-        if (command !is Command.Stop) {
+        if (!startedAsForeground && command !is Command.Stop) {
             val connected = VpnController.state.value as? VpnState.Connected
-            val text = if (command == Command.Start && connected != null) getString(R.string.notification_connected, connected.serverName)
-                else getString(R.string.notification_connecting)
+            val text = if (connected != null) getString(R.string.notification_connected, connected.serverName)
+            else getString(R.string.notification_connecting)
             startForegroundCompat(buildNotification(text))
         }
         commands.trySend(command)
@@ -186,7 +193,6 @@ class IceFlowVpnService : VpnService() {
         scope.cancel()
         synchronized(operationLock) {
             desiredController.userStop()
-            // releaseResources enters Stopping, so retain the primary error before cleanup.
             val primaryError = (VpnController.state.value as? VpnState.Error)?.presentation?.type
             val release = releaseResources(closeTun = true, stopXray = true)
             if (!release.succeeded) {
@@ -195,7 +201,11 @@ class IceFlowVpnService : VpnService() {
             val error = VpnFailurePolicy.afterCleanup(primaryError, release.succeeded)
             if (error == null) VpnController.setState(VpnState.Idle) else publishError(error)
         }
+        uidResolver?.clearCache()
+        uidResolver = null
+        CoreVariantBridge.registerUidResolver(null)
         CoreVariantBridge.registerVpnService(null)
+        AppLog.flushSync()
         super.onDestroy()
     }
 
@@ -214,16 +224,7 @@ class IceFlowVpnService : VpnService() {
                 startVpn()
             }
             is Command.Switch -> if (desiredController.shouldReconnectForConfigurationChange(VpnController.state.value)) {
-                val container = (application as IceFlowApp).container
-                val store = container.servers.store.value
-                if (!command.force &&
-                    activeConfiguration?.matches(connectionConfiguration(container.settings.settings.value, store)) == true
-                ) return
-                resetRetry()
-                val sameNode = store.selected?.id == activeServerId
-                // 同节点快速重连：保留核心进程，只重启 TUN 转发
-                releaseResources(closeTun = false, stopXray = !sameNode)
-                startVpn()
+                handleConfigurationSwitch(command.force)
             }
             Command.RetryNow -> if (desiredController.manualRetry(VpnController.state.value)) {
                 // 用户手动重试：立即尝试，不再等待退避计时器
@@ -247,26 +248,34 @@ class IceFlowVpnService : VpnService() {
                 releaseResources(closeTun = false, stopXray = true)
                 scheduleRetry()
             }
-            is Command.Available -> if (networks.add(command.network) && desiredRunning) {
+            is Command.Available -> {
+                val previous = activeDefaultNetwork
+                activeDefaultNetwork = command.network
+                if (!desiredRunning) return
+                // 首次注册回调上报当前已连接的默认网络时，不拆毁刚建立的隧道。
+                if (previous == null && VpnController.state.value is VpnState.Connected) return
+                if (previous == command.network) return
                 resetRetry()
-                // 网络恢复时通知核心刷新 DNS 与出站状态，尽量复用核心
                 runCatching { CoreVariantBridge.onNetworkChange() }
-                val container = (application as IceFlowApp).container
-                val sameNode = container.servers.selected?.id == activeServerId
-                releaseResources(closeTun = false, stopXray = !sameNode)
-                // 网络恢复时立即重连，不再延迟
-                scheduleRetry(100)
+                if (VpnController.state.value == VpnState.WaitingNetwork || !CoreVariantBridge.isHealthy()) {
+                    val container = (application as IceFlowApp).container
+                    val sameNode = container.servers.selected?.id == activeServerId
+                    releaseResources(closeTun = false, stopXray = !sameNode)
+                    scheduleRetry(100)
+                }
             }
-            is Command.Lost -> if (networks.remove(command.network) && desiredRunning) {
+            is Command.Lost -> {
+                if (activeDefaultNetwork != command.network) return
+                activeDefaultNetwork = null
+                if (!desiredRunning) return
                 resetRetry()
                 runCatching { CoreVariantBridge.onNetworkChange() }
-                val container = (application as IceFlowApp).container
-                val sameNode = container.servers.selected?.id == activeServerId
-                releaseResources(closeTun = false, stopXray = !sameNode)
-                // 有其他网络可用时快速切换，延迟从 500ms 降至 100ms
-                if (networks.isNotEmpty()) scheduleRetry(100) else {
-                    // 底层网络完全不可用：等待网络恢复，而不是盲目重试。
-                    // 界面显示"等待网络恢复"，避免用户对着转圈干等几十秒。
+                if (hasUnderlyingNetwork()) {
+                    scheduleRetry(150)
+                } else {
+                    val container = (application as IceFlowApp).container
+                    val sameNode = container.servers.selected?.id == activeServerId
+                    releaseResources(closeTun = false, stopXray = !sameNode)
                     VpnController.setState(VpnState.WaitingNetwork)
                     updateNotification("等待网络恢复")
                 }
@@ -282,7 +291,10 @@ class IceFlowVpnService : VpnService() {
 
     private fun connectionConfiguration(settings: AppSettings, store: ServerStore): ConnectionConfiguration {
         val container = (application as IceFlowApp).container
-        val runtimeSettings = settings.copy(expandedRemoteRules = container.routingRuleSets.loadEnabled(settings.remoteRuleSets))
+        val effective = settings.effectiveSettings()
+        val runtimeSettings = effective.copy(
+            expandedRemoteRules = container.routingRuleSets.loadEnabled(effective.remoteRuleSets),
+        )
         val profile = store.selected
         val config = runCatching {
             profile?.let { CoreVariantBridge.buildConfig(it, runtimeSettings, includeInbound = false, store = store) }
@@ -293,7 +305,7 @@ class IceFlowVpnService : VpnService() {
     private fun scheduleRetry(delayMs: Long? = null) {
         if (!desiredRunning || destroyed) return
         if (delayMs == null && desiredController.retryExhausted(5)) {
-            val errorType = if (networks.isEmpty()) VpnErrorType.NETWORK_UNAVAILABLE else VpnErrorType.RETRIES_EXHAUSTED
+            val errorType = if (!hasUnderlyingNetwork()) VpnErrorType.NETWORK_UNAVAILABLE else VpnErrorType.RETRIES_EXHAUSTED
             desiredController.terminateWithCleanup(
                 cleanup = {
                     retryJob?.cancel()
@@ -321,7 +333,7 @@ class IceFlowVpnService : VpnService() {
         val expectedGeneration = desiredController.issueRetryToken()
         retryJob?.cancel()
         // 底层网络还没回来时，明确告诉界面"在等网络"，而不是显示"正在连接"。
-        if (networks.isEmpty()) {
+        if (!hasUnderlyingNetwork()) {
             VpnController.setState(VpnState.WaitingNetwork)
             updateNotification("等待网络恢复")
         } else {
@@ -422,26 +434,31 @@ class IceFlowVpnService : VpnService() {
             }
 
             failureType = VpnErrorType.CONFIGURATION_OR_SUBSCRIPTION
+            val tunDnsIps = VpnConfigDiff.extractTunDnsIps(settings.dnsServers, settings.ipv6Enabled)
             val builder = Builder()
                 .setSession(profile.name)
                 .setMtu(settings.tunMtu)
                 .addAddress(TUN_ADDRESS_V4, 30)
                 .addRoute("0.0.0.0", 0)
                 // 同时接管 IPv6，防止 IPv6 流量绕过隧道泄漏
-            settings.dnsServers.forEach { builder.addDnsServer(it) }
+            tunDnsIps.forEach { builder.addDnsServer(it) }
             if (settings.ipv6Enabled) {
                 builder.addAddress(TUN_ADDRESS_V6, 126).addRoute("::", 0)
             }
+            val lockedPackages = VpnConfigDiff.lockedPackagesOf(settings)
             if ((settings.appRoutingEnabled || settings.proxyAppsOnly) && appProxyMode) {
                 val installed = packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
-                val allowed = settings.bypassApps.filter { it != packageName && it in installed }
+                // 受应用锁控制的应用必须进入 VPN TUN，内核才具备拦截与策略执行能力。
+                val allowed = (settings.bypassApps + lockedPackages)
+                    .filter { it != packageName && it in installed }
+                    .distinct()
                 require(allowed.isNotEmpty()) { "分应用代理模式下请至少选择一个已安装的应用" }
                 allowed.forEach { builder.addAllowedApplication(it) }
             } else {
                 builder.addDisallowedApplication(packageName)
-                if (settings.appRoutingEnabled) settings.bypassApps.filter { it != packageName }.forEach {
-                    runCatching { builder.addDisallowedApplication(it) }
-                }
+                if (settings.appRoutingEnabled) settings.bypassApps
+                    .filter { it != packageName && it !in lockedPackages }
+                    .forEach { runCatching { builder.addDisallowedApplication(it) } }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
 
@@ -465,6 +482,8 @@ class IceFlowVpnService : VpnService() {
             if (destroyed) { releaseResources(closeTun = true, stopXray = true); return }
             activeServerId = profile.id
             activeConfiguration = configuration
+            activeTunSignature = VpnConfigDiff.tunSignature(settings)
+            activeRoutingKey = VpnConfigDiff.routingKey(configuration.settings, store)
             persistedUp = 0
             persistedDown = 0
             persistedAt = SystemClock.elapsedRealtime()
@@ -494,7 +513,7 @@ class IceFlowVpnService : VpnService() {
             Log.e(TAG, "start failed", t)
             AppLog.write(this, "ERROR", "VPN 连接失败：${t.message}")
             releaseResources(closeTun = false, stopXray = true)
-            val classifiedFailure = if (failureType == VpnErrorType.CORE_START_FAILED && networks.isEmpty()) {
+            val classifiedFailure = if (failureType == VpnErrorType.CORE_START_FAILED && !hasUnderlyingNetwork()) {
                 VpnErrorType.NETWORK_UNAVAILABLE
             } else failureType
             if (tun == null || classifiedFailure == VpnErrorType.CONFIGURATION_OR_SUBSCRIPTION || classifiedFailure == VpnErrorType.VPN_AUTHORIZATION_DENIED) {
@@ -565,6 +584,8 @@ class IceFlowVpnService : VpnService() {
         if (stopXray) {
             activeServerId = null
             activeConfiguration = null
+            activeTunSignature = null
+            activeRoutingKey = null
             activeTunnelPort = 0
             activeTunnelUser = ""
             activeTunnelPass = ""
@@ -631,14 +652,110 @@ class IceFlowVpnService : VpnService() {
         val id = activeServerId ?: return
         if (!force && SystemClock.elapsedRealtime() - persistedAt < 30_000) return
         runCatching {
-            val stats = CoreVariantBridge.stats()
-            val up = (stats[0] - persistedUp).coerceAtLeast(0)
-            val down = (stats[1] - persistedDown).coerceAtLeast(0)
-            if (up > 0 || down > 0) (application as IceFlowApp).container.servers.addTraffic(id, up, down)
-            persistedUp = stats[0]
-            persistedDown = stats[1]
+            // 优先使用按出站拆分的 proxy 流量，避免把 DIRECT / REJECT 流量计入代理节点。
+            val proxyStats = runCatching { CoreVariantBridge.queryStats() }.getOrNull()
+            val totalUp: Long
+            val totalDown: Long
+            if (proxyStats != null && (proxyStats.outboundUplink.containsKey("proxy") || proxyStats.outboundDownlink.containsKey("proxy"))) {
+                totalUp = proxyStats.outboundUplink["proxy"] ?: 0L
+                totalDown = proxyStats.outboundDownlink["proxy"] ?: 0L
+            } else {
+                val stats = CoreVariantBridge.stats()
+                totalUp = stats[0]
+                totalDown = stats[1]
+            }
+            val up = (totalUp - persistedUp).coerceAtLeast(0)
+            val down = (totalDown - persistedDown).coerceAtLeast(0)
+            val servers = (application as IceFlowApp).container.servers
+            if (up > 0 || down > 0) servers.addTraffic(id, up, down)
+            if (force) servers.flushTrafficBuffer()
+            persistedUp = totalUp
+            persistedDown = totalDown
             persistedAt = SystemClock.elapsedRealtime()
         }.onFailure { AppLog.write(this, "WARN", "流量统计保存失败：${it.message}") }
+    }
+
+    private fun handleConfigurationSwitch(force: Boolean) {
+        val container = (application as IceFlowApp).container
+        val store = container.servers.store.value
+        val settings = container.settings.settings.value
+        val nextConfiguration = connectionConfiguration(settings, store)
+        if (!force && activeConfiguration?.matches(nextConfiguration) == true) return
+        resetRetry()
+
+        val profile = store.selected
+        val nextTun = VpnConfigDiff.tunSignature(settings)
+        val nextRoutingKey = VpnConfigDiff.routingKey(nextConfiguration.settings, store)
+        val canTryHotReload = profile != null &&
+            CoreVariantBridge.supportsHotReload &&
+            CoreVariantBridge.isHealthy() &&
+            activeTunnelPort > 0 &&
+            tun != null
+
+        if (canTryHotReload) {
+            val hotResult = runCatching {
+                val cfg = CoreVariantBridge.buildConfig(
+                    profile!!,
+                    nextConfiguration.settings,
+                    store = store,
+                    tunnelPort = activeTunnelPort,
+                    tunnelAuth = activeTunnelUser to activeTunnelPass,
+                )
+                val action = VpnConfigDiff.classify(
+                    previousTun = activeTunSignature,
+                    nextTun = nextTun,
+                    previousCoreConfig = activeCoreConfig,
+                    nextCoreConfig = cfg,
+                    previousServerId = activeServerId,
+                    nextServerId = profile.id,
+                    previousRoutingKey = activeRoutingKey,
+                    nextRoutingKey = nextRoutingKey,
+                    supportsHotReload = true,
+                    closeExistingHint = settings.appLock.enabled && settings.appLock.closeConnections &&
+                        activeConfiguration?.settings?.appLock != settings.appLock,
+                )
+                when (action) {
+                    ReloadAction.NONE -> true
+                    ReloadAction.HOT_RELOAD_KEEP_CONNECTIONS, ReloadAction.HOT_RELOAD_CLOSE_CONNECTIONS -> {
+                        persistTraffic(force = true)
+                        CoreVariantBridge.reload(cfg, closeExisting = action == ReloadAction.HOT_RELOAD_CLOSE_CONNECTIONS)
+                        activeCoreConfig = cfg
+                        activeConfiguration = nextConfiguration
+                        activeRoutingKey = nextRoutingKey
+                        if (activeServerId != profile.id) {
+                            activeServerId = profile.id
+                            persistedUp = 0
+                            persistedDown = 0
+                            persistedAt = SystemClock.elapsedRealtime()
+                        }
+                        val (connectedUser, connectedPass) = CoreVariantBridge.connectedProxyAuth(
+                            settings,
+                            activeTunnelUser to activeTunnelPass,
+                        )
+                        val connectedState = VpnState.Connected(
+                            profile.name,
+                            System.currentTimeMillis(),
+                            activeTunnelPort,
+                            connectedUser,
+                            connectedPass,
+                            profile.id,
+                        )
+                        VpnController.setState(connectedState)
+                        updateNotification(getString(R.string.notification_connected, profile.name))
+                        AppLog.write(this, "INFO", "零断流热重载完成：${profile.name} (closeExisting=${action == ReloadAction.HOT_RELOAD_CLOSE_CONNECTIONS})")
+                        true
+                    }
+                    ReloadAction.REBUILD_TUN_AND_CORE -> false
+                }
+            }.onFailure {
+                AppLog.write(this, "WARN", "热重载回退为完整重建：${it.message}")
+            }.getOrDefault(false)
+            if (hotResult) return
+        }
+
+        val sameNode = profile?.id == activeServerId
+        releaseResources(closeTun = false, stopXray = !sameNode)
+        startVpn()
     }
 
     private fun updateNotification(text: String) {

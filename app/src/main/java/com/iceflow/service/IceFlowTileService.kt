@@ -13,30 +13,21 @@ import com.iceflow.MainActivity
 import com.iceflow.R
 import com.iceflow.data.model.AppLanguage
 import com.iceflow.i18n.stringsOf
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * 纯事件驱动快捷设置磁贴：仅在 VPN 状态或选中节点变化时更新，
+ * 移除历史 70ms 轮询动画循环，避免 WaitingNetwork/Connecting 期间高频 IPC 耗电。
+ */
 class IceFlowTileService : TileService() {
     private var scope: CoroutineScope? = null
     private var selectedName: String? = null
     private var recentErrorType: VpnErrorType? = null
-    private val fallbackScope = MainScope()
-    private var flowFrameIndex = 0
-    @Volatile private var flowActive = false
-    private var flowJob: kotlinx.coroutines.Job? = null
-
-    private val flowFrames = listOf(
-        R.drawable.ic_tile_flow_00, R.drawable.ic_tile_flow_01, R.drawable.ic_tile_flow_02,
-        R.drawable.ic_tile_flow_03, R.drawable.ic_tile_flow_04, R.drawable.ic_tile_flow_05,
-        R.drawable.ic_tile_flow_06, R.drawable.ic_tile_flow_07, R.drawable.ic_tile_flow_08,
-        R.drawable.ic_tile_flow_09, R.drawable.ic_tile_flow_10, R.drawable.ic_tile_flow_11,
-    )
 
     override fun onTileAdded() {
         super.onTileAdded()
@@ -65,14 +56,12 @@ class IceFlowTileService : TileService() {
     override fun onStopListening() {
         scope?.cancel()
         scope = null
-        stopFlowLoop()
         super.onStopListening()
     }
 
     override fun onDestroy() {
         scope?.cancel()
         scope = null
-        fallbackScope.cancel()
         super.onDestroy()
     }
 
@@ -130,15 +119,10 @@ class IceFlowTileService : TileService() {
         val language = AppLanguage.fromTag((application as? IceFlowApp)?.container?.settings?.settings?.value?.language)
         val labels = tileLabels(language)
         val presentation = VpnTilePolicy.presentation(state, recentErrorType, language, labels)
-        if (state == VpnState.Connecting || state == VpnState.WaitingNetwork) {
-            flowActive = true
-            startFlowLoop()
-        } else {
-            stopFlowLoop()
-        }
 
         val nodeName = if (presentation.showNodeName) {
-            (state as? VpnState.Connected)?.serverName?.takeIf { it.isNotBlank() } ?: selectedName?.takeIf { it.isNotBlank() }
+            (state as? VpnState.Connected)?.serverName?.takeIf { it.isNotBlank() }
+                ?: selectedName?.takeIf { it.isNotBlank() }
         } else null
         val shortNode = nodeName?.let { if (it.length > 12) it.take(11) + "..." else it }
         tile.state = when (presentation.state) {
@@ -146,7 +130,11 @@ class IceFlowTileService : TileService() {
             VpnTileState.INACTIVE -> Tile.STATE_INACTIVE
         }
         tile.icon = Icon.createWithResource(this, iconFor(presentation.icon))
-        tile.contentDescription = listOfNotNull("IceFlow", presentation.subtitle.ifBlank { labels.disconnected }, nodeName).joinToString(" · ")
+        tile.contentDescription = listOfNotNull(
+            "IceFlow",
+            presentation.subtitle.ifBlank { labels.disconnected },
+            nodeName,
+        ).joinToString(" · ")
         tile.label = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && state is VpnState.Error) {
             VpnErrorCatalog.shortLabel(state.presentation.type, language)
         } else shortNode ?: getString(R.string.app_name)
@@ -156,32 +144,8 @@ class IceFlowTileService : TileService() {
 
     private fun iconFor(icon: VpnTileIcon): Int = when (icon) {
         VpnTileIcon.ACTIVE -> R.drawable.ic_tile_active
-        VpnTileIcon.CONNECTING, VpnTileIcon.WAITING_NETWORK -> flowFrames[flowFrameIndex % flowFrames.size]
-        VpnTileIcon.DEFAULT, VpnTileIcon.STOPPING, VpnTileIcon.ERROR -> R.drawable.ic_tile
-    }
-
-    private fun startFlowLoop() {
-        if (flowJob?.isActive == true) return
-        flowJob = fallbackScope.launch {
-            while (isActive && flowActive) {
-                delay(70)
-                if (!flowActive) break
-                flowFrameIndex = (flowFrameIndex + 1) % flowFrames.size
-                renderIconOnly()
-            }
-        }
-    }
-
-    private fun stopFlowLoop() {
-        flowActive = false
-        flowJob?.cancel()
-        flowJob = null
-    }
-
-    private fun renderIconOnly() {
-        val tile = qsTile ?: return
-        tile.icon = Icon.createWithResource(this, flowFrames[flowFrameIndex % flowFrames.size])
-        tile.updateTile()
+        VpnTileIcon.CONNECTING -> R.drawable.ic_tile_flow_00
+        VpnTileIcon.WAITING_NETWORK, VpnTileIcon.DEFAULT, VpnTileIcon.STOPPING, VpnTileIcon.ERROR -> R.drawable.ic_tile
     }
 
     private fun repository() = (applicationContext as? IceFlowApp)?.container?.servers

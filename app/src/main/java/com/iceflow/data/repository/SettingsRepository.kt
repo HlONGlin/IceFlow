@@ -1,6 +1,8 @@
 package com.iceflow.data.repository
 
 import android.content.Context
+import com.iceflow.data.model.AppLockConfig
+import com.iceflow.data.model.RoutingProfile
 import com.iceflow.data.model.AppSettings
 import com.iceflow.data.model.RoutingRules
 import com.iceflow.data.model.AppLanguage
@@ -16,58 +18,36 @@ import kotlinx.coroutines.flow.asStateFlow
 
 class SettingsRepository(context: Context) {
 
+    private val sqlite = com.iceflow.data.storage.IceFlowSqliteStore.shared(context)
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_settings.value)
+        val current = _settings.value
+        val changed = transform(current)
+        val next = if (current.activeRoutingProfileId != changed.activeRoutingProfileId ||
+            current.effectiveSettings().remoteRuleSets != changed.effectiveSettings().remoteRuleSets)
+            changed.copy(expandedRemoteRules = emptyList()) else changed
         next.validate()
-        val encodedRules = RoutingRules.encode(next.routingRules)
-        val editor = prefs.edit().apply {
-            putInt(KEY_SOCKS_PORT, next.socksPort)
-            putString(KEY_REMOTE_DNS, next.remoteDns)
-            putString(KEY_DOMESTIC_DNS, next.domesticDns)
-            putBoolean(KEY_BYPASS_LAN, next.bypassLan)
-            putBoolean(KEY_FAKE_DNS, next.fakeDns)
-            putString("test_url", next.testUrl)
-            putString("routing_rules", encodedRules)
-            putString("routing_rule_sets", Json.encodeToString(ListSerializer(RemoteRoutingRuleSet.serializer()), next.remoteRuleSets))
-            putStringSet("bypass_apps", next.bypassApps.toSet())
-            putBoolean("proxy_apps_only", next.proxyAppsOnly)
-            putBoolean("ipv6_enabled", next.ipv6Enabled)
-            putInt(KEY_TUN_MTU, next.tunMtu)
-            putString("dns_servers", next.dnsServers.joinToString("\n"))
-            putBoolean("socks_enabled", next.socksEnabled)
-            putBoolean("socks_udp", next.socksUdp)
-            putString("socks_username", next.socksUsername)
-            putString("socks_password", next.socksPassword)
-            putBoolean("http_enabled", next.httpEnabled)
-            putInt("http_port", next.httpPort)
-            putBoolean("allow_lan", next.allowLan)
-            putBoolean("dns_proxy_enabled", next.dnsProxyEnabled)
-            putString("theme", next.theme.name)
-            putString("night_mode", next.nightMode.name)
-            putString("text_size", next.textSize.name)
-            putString("routing_mode", next.routingMode.name)
-            putBoolean("show_traffic_stats", next.showTrafficStats)
-            putBoolean("show_node_latency", next.showNodeLatency)
-            putBoolean("show_public_ip", next.showPublicIp)
-            putInt("log_retention_days", next.logRetentionDays)
-            putBoolean("app_proxy_mode", next.appProxyMode)
-            putBoolean("app_routing_enabled", next.appRoutingEnabled)
-            putString("language", next.language)
-        }
-        check(editor.commit()) { "设置保存失败，请检查存储空间" }
+        sqlite.saveSettings(next)
         _settings.value = next
     }
 
     private fun load(): AppSettings {
+        sqlite.loadSettings()?.let { return it }
+        // Until the first transaction succeeds the original SharedPreferences remain authoritative.
         val d = AppSettings()
         val bypassApps = prefs.getStringSet("bypass_apps", emptySet())?.toList().orEmpty()
         val legacyProxyAppsOnly = prefs.getBoolean("proxy_apps_only", false)
-        return AppSettings(
+        val legacy = AppSettings(
+            appLock = prefs.getString("app_lock", null)?.let { Json.decodeFromString<AppLockConfig>(it) } ?: d.appLock,
+            routingProfiles = prefs.getString("profiles", null)?.let { Json.decodeFromString<List<RoutingProfile>>(it) }.orEmpty(),
+            activeRoutingProfileId = prefs.getString("active_profile", null),
+            speedTestConcurrency = prefs.getInt("probe_concurrency", d.speedTestConcurrency),
+            checkUpdateViaProxy = prefs.getBoolean("update_proxy", d.checkUpdateViaProxy),
+            floatingBubbleEnabled = prefs.getBoolean("bubble", d.floatingBubbleEnabled),
             socksPort = prefs.getInt(KEY_SOCKS_PORT, d.socksPort),
             remoteDns = prefs.getString(KEY_REMOTE_DNS, d.remoteDns) ?: d.remoteDns,
             domesticDns = prefs.getString(KEY_DOMESTIC_DNS, d.domesticDns) ?: d.domesticDns,
@@ -101,6 +81,8 @@ class SettingsRepository(context: Context) {
             appRoutingEnabled = prefs.getBoolean("app_routing_enabled", legacyProxyAppsOnly || bypassApps.isNotEmpty()),
             language = AppLanguage.fromTag(prefs.getString("language", d.language)).tag,
         )
+        sqlite.saveSettings(legacy)
+        return legacy
     }
 
     private companion object {

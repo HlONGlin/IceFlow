@@ -117,7 +117,7 @@ impl Http {
         let mut stream = endpoint.connect().await?;
         if let Some(tls) = &self.tls {
             let tls_stream = tls.connect(stream).await?;
-            if let Some(alpn) = tls_stream.get_ref().1.alpn_protocol() {
+            if let Some(alpn) = tls_stream.alpn_protocol() {
                 if alpn != b"http/1.1" {
                     return Err(CoreError::Protocol(
                         "HTTP CONNECT requires HTTP/1.1 ALPN".into(),
