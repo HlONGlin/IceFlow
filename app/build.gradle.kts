@@ -34,8 +34,8 @@ android {
         applicationId = "com.iceflow"
         minSdk = 26
         targetSdk = 35
-        versionCode = providers.gradleProperty("iceflow.versionCode").getOrElse("201").toInt().also { require(it > 0) }
-        versionName = providers.gradleProperty("iceflow.versionName").getOrElse("0.2.0.1")
+        versionCode = providers.gradleProperty("iceflow.versionCode").getOrElse("210").toInt().also { require(it > 0) }
+        versionName = providers.gradleProperty("iceflow.versionName").getOrElse("0.2.1.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
